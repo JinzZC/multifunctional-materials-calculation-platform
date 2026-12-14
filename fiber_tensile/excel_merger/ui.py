@@ -43,14 +43,39 @@ class _MergeWorker(QObject):
             self.failed.emit(str(exc))
 
 
+class _ExportWorker(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+    progress = Signal(int, int, str)
+
+    def __init__(self, path, result):
+        super().__init__()
+        self.path = path
+        self.result = result
+
+    @Slot()
+    def run(self):
+        try:
+            export_merged_workbook(self.path, self.result, progress_callback=self.progress.emit,
+                                   is_cancelled=QThread.currentThread().isInterruptionRequested)
+            self.finished.emit(self.path)
+        except MergeCancelled:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ExcelMergerTab(QWidget):
     """扫描、预览并导出多个目录中的 Excel 表格。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._revision = 0
+        self._preview_revision = 0
         self._result: MergeResult | None = None
         self._thread: QThread | None = None
-        self._worker: _MergeWorker | None = None
+        self._worker: _MergeWorker | _ExportWorker | None = None
         self._build_ui()
 
     def _build_ui(self):
@@ -238,6 +263,16 @@ class ExcelMergerTab(QWidget):
                 self._combo_duplicates.currentData() != "all"))
         self._edit_filename_filter.textChanged.connect(self._filename_filter_changed)
         self._check_recursive.toggled.connect(self._filename_filter_changed)
+        self._files.itemChanged.connect(self._invalidate)
+        self._spin_header.valueChanged.connect(self._invalidate)
+        for combo in (self._combo_sheet_mode, self._combo_columns,
+                      self._combo_formula, self._combo_duplicates):
+            combo.currentIndexChanged.connect(self._invalidate)
+        for edit in (self._edit_sheet, self._edit_column_mappings, self._edit_sample_column,
+                     self._edit_secondary_sort, self._edit_duplicate_columns):
+            edit.textChanged.connect(self._invalidate)
+        for check in (self._check_source, self._check_empty, self._check_sort_sample):
+            check.toggled.connect(self._invalidate)
 
     def _add_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "选择包含 Excel 文件的文件夹")
@@ -362,12 +397,18 @@ class ExcelMergerTab(QWidget):
         except ValueError as exc:
             QMessageBox.warning(self, "设置不完整", str(exc))
             return
+        self._invalidate()
+        self._preview_revision = self._revision
+        self._start_worker(_MergeWorker(paths, options, self._folder_paths()))
+
+    def _start_worker(self, worker):
+        self._worker = worker
         self._set_busy(True)
         self._thread = QThread(self)
-        self._worker = _MergeWorker(paths, options, self._folder_paths())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._preview_ready)
+        self._worker.finished.connect(self._export_ready if isinstance(worker, _ExportWorker)
+                                      else self._preview_ready)
         self._worker.failed.connect(self._preview_failed)
         self._worker.cancelled.connect(self._preview_cancelled)
         self._worker.progress.connect(self._preview_progress)
@@ -383,16 +424,20 @@ class ExcelMergerTab(QWidget):
 
     @Slot(object)
     def _preview_ready(self, result):
+        if self._preview_revision != self._revision:
+            self._lbl_summary.setText("设置已改变，请重新预览。")
+            return
         self._result = result
         self._show_result(result)
 
     @Slot(str)
     def _preview_failed(self, message):
-        QMessageBox.critical(self, "提取失败", message)
+        self._lbl_summary.setText("操作失败，请检查文件或设置。")
+        QMessageBox.critical(self, "操作失败", message)
 
     @Slot()
     def _preview_cancelled(self):
-        self._lbl_summary.setText("提取已取消，未生成新的合并结果")
+        self._lbl_summary.setText("操作已取消，未写入新结果")
 
     @Slot(int, int, str)
     def _preview_progress(self, completed, total, filename):
@@ -431,7 +476,7 @@ class ExcelMergerTab(QWidget):
             for column, value in enumerate(result.rows[row]):
                 self._preview.setItem(row, column, QTableWidgetItem(
                     "" if value is None else str(value)))
-        self._btn_export.setEnabled(bool(result.rows))
+        self._btn_export.setEnabled(self._thread is None and bool(result.rows))
         self._lbl_summary.setText(
             f"合并 {len(result.rows):,} 行、{len(result.headers)} 列；"
             f"成功 {result.successful_sheets} 个数据表，异常 {result.failed_sheets} 个")
@@ -446,22 +491,18 @@ class ExcelMergerTab(QWidget):
         self._lbl_log.setText(" ".join(details))
 
     def _export(self):
-        if not self._result or not self._result.rows:
+        if self._thread or not self._result or not self._result.rows:
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "导出合并总表", "Excel数据合并总表.xlsx", "Excel 工作簿 (*.xlsx)")
         if not path:
             return
-        try:
-            source_paths = {str(Path(p).resolve()).casefold() for p in self._selected_files()}
-            target = str(Path(path).with_suffix(".xlsx").resolve()).casefold()
-            if target in source_paths:
-                raise ValueError("导出文件不能覆盖任何源 Excel 文件，请选择新的文件名。")
-            export_merged_workbook(path, self._result)
-        except Exception as exc:
-            QMessageBox.critical(self, "导出失败", str(exc))
-            return
-        QMessageBox.information(self, "导出完成", f"总表已保存：\n{Path(path).with_suffix('.xlsx')}")
+        self._start_worker(_ExportWorker(Path(path).with_suffix(".xlsx"), self._result))
+
+    @Slot(object)
+    def _export_ready(self, path):
+        self._lbl_summary.setText(f"已导出：{path}" if self._result else "设置已改变，请重新预览。")
+        QMessageBox.information(self, "导出完成", f"总表已保存：\n{path}")
 
     def _set_busy(self, busy):
         self._progress.setVisible(busy)
@@ -470,15 +511,21 @@ class ExcelMergerTab(QWidget):
             self._progress.setFormat("正在准备……")
         self._btn_cancel.setVisible(busy)
         self._btn_cancel.setEnabled(busy)
-        self._btn_cancel.setText("取消提取")
+        exporting = isinstance(self._worker, _ExportWorker)
+        self._btn_cancel.setText("取消导出" if exporting else "取消提取")
         self._btn_preview.setEnabled(not busy)
         self._btn_scan.setEnabled(not busy)
         self._btn_export.setEnabled(not busy and bool(self._result and self._result.rows))
-        self._lbl_summary.setText("正在读取并校验 Excel 文件……" if busy else self._lbl_summary.text())
+        if busy:
+            self._lbl_summary.setText("正在导出当前预览……" if exporting else "正在读取并校验文件……")
 
-    def _invalidate(self):
+    def _invalidate(self, *_):
+        self._revision += 1
+        if self._result is not None:
+            self._lbl_summary.setText("设置已改变，请重新预览。")
         self._result = None
         self._btn_export.setEnabled(False)
         self._preview.clear()
         self._preview.setRowCount(0)
         self._preview.setColumnCount(0)
+        self._lbl_log.clear()

@@ -3,7 +3,7 @@
 from .core import MODES, SOURCES
 
 
-def build_figure(entries):
+def build_figure(entries, fig=None):
     import numpy as np
     from matplotlib.figure import Figure
     from ..config import apply_matplotlib_chinese
@@ -11,7 +11,10 @@ def build_figure(entries):
     apply_matplotlib_chinese()
     shown = entries[:20]
     modes = list(dict.fromkeys(e["spec"].mode for e in shown))
-    fig = Figure(figsize=(8, max(4.5, len(modes) * 3.5)), constrained_layout=True)
+    if fig is None:
+        fig = Figure(figsize=(8, max(4.5, len(modes) * 3.5)), constrained_layout=True)
+    else:
+        fig.clear()
     for row, mode in enumerate(modes):
         ax = fig.add_subplot(len(modes), 1, row + 1)
         subset = [e for e in shown if e["spec"].mode == mode]
@@ -19,7 +22,8 @@ def build_figure(entries):
             result = entry["result"]
             indices = np.unique(np.r_[np.linspace(0, len(result.strain) - 1,
                                                    min(5000, len(result.strain)), dtype=int),
-                                      result.peak_index])
+                                      result.peak_index, result.fit_indices[0], result.fit_indices[-1],
+                                      max(0, entry["spec"].fracture_point - 1)])
             strain = np.asarray(result.strain) * 100
             label = f"{entry['name']} · {SOURCES[entry['spec'].source]}"
             line, = ax.plot(strain[indices], np.asarray(result.stress_mpa)[indices], label=label, lw=1.4)

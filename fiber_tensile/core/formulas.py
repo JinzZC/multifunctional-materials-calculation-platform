@@ -14,8 +14,10 @@
 """
 
 import math
+from dataclasses import replace
 
 from .modes import get_mode_spec
+from .units import force_to_cn
 
 
 def _require_positive(value, name: str) -> float:
@@ -68,3 +70,18 @@ def compute_strength(mode: str, force_cn: float, diameter_um=None,
     if dim is None:
         raise ValueError(f"{spec.label}缺少{spec.dim_label}")
     return spec.compute(force_cn, dim, density_gcm3)
+
+
+def sample_strength(sample, mode, density):
+    """按原始强力和批次条件重算，永不读取缓存结果。"""
+    return compute_strength(mode, force_to_cn(sample.breaking_force, sample.force_unit),
+                            sample.diameter_um, sample.linear_density_dtex, density)
+
+
+def recalculated_batch(batch):
+    """用同一份独立快照生成明细、统计和拟合，不改写原记录。"""
+    samples = []
+    for sample in batch.samples:
+        strength, mpa = sample_strength(sample, batch.mode, batch.density)
+        samples.append(replace(sample, strength=strength, strength_mpa=mpa))
+    return replace(batch, samples=samples, sample_count=len(samples))

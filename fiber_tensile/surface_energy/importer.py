@@ -91,7 +91,7 @@ def _is_blank(v) -> bool:
     return isinstance(v, str) and not v.strip()
 
 
-def _parse_number(raw, column, row_number, errors, required=True, allow_zero=False):
+def _parse_number(raw, column, row_number, errors, required=True, allow_zero=False, separator="auto"):
     if raw is None or (isinstance(raw, str) and not raw.strip()) \
             or (isinstance(raw, float) and math.isnan(raw)):
         if required:
@@ -101,7 +101,7 @@ def _parse_number(raw, column, row_number, errors, required=True, allow_zero=Fal
         value = float(raw)
     else:
         try:
-            value = float(parse_decimal_text(str(raw)))
+            value = float(parse_decimal_text(str(raw), separator))
         except ValueError:
             errors.append(RowError(row_number, f"{column}不是有效数字", column, raw))
             return None
@@ -114,8 +114,8 @@ def _parse_number(raw, column, row_number, errors, required=True, allow_zero=Fal
     return value
 
 
-def _parse_angle(raw, row_number, errors):
-    value = _parse_number(raw, "接触角(°)", row_number, errors)
+def _parse_angle(raw, row_number, errors, separator="auto"):
+    value = _parse_number(raw, "接触角(°)", row_number, errors, separator=separator)
     if value is None:
         return None
     if not 0.0 < value < 180.0:
@@ -160,7 +160,7 @@ def _parse_method(raw, row_number, errors):
 
 def parse_measurement_file(path, *, sheet_name=0,
                            header_row: int | str | None = "auto",
-                           column_mapping: dict[str, str] | None = None) -> ImportPreview:
+                           column_mapping: dict[str, str] | None = None, decimal_separator="auto") -> ImportPreview:
     """解析表面能数据文件；文件级错误（格式/表头）抛 ImportFileError。"""
     df = read_table(Path(path), sheet_name=sheet_name, header_row=header_row,
                     header_aliases=_ALIAS_MAP)
@@ -188,6 +188,8 @@ def parse_measurement_file(path, *, sheet_name=0,
     methods: set = set()
     remark = test_date = None
     for idx, row in df.iterrows():
+        if all(_is_blank(v) for v in row.values):
+            continue
         row_number = source_header_row + idx + 1
         errors: list = []
         warnings: list = []
@@ -198,15 +200,15 @@ def parse_measurement_file(path, *, sheet_name=0,
         else:
             liquid_name = str(row[mapping["liquid_name"]]).strip()
         gamma_total = _parse_number(row[mapping["gamma_total"]], "γ_L(mN/m)",
-                                    row_number, errors)
+                                    row_number, errors, separator=decimal_separator)
         # 分量允许为 0（非极性液体的极性分量为 0）
         gamma_d = _parse_number(row[mapping["gamma_d"]], "γ^d(mN/m)", row_number,
-                                errors, required=False, allow_zero=True) \
+                                errors, required=False, allow_zero=True, separator=decimal_separator) \
             if "gamma_d" in mapping else None
         gamma_p = _parse_number(row[mapping["gamma_p"]], "γ^p(mN/m)", row_number,
-                                errors, required=False, allow_zero=True) \
+                                errors, required=False, allow_zero=True, separator=decimal_separator) \
             if "gamma_p" in mapping else None
-        angle = _parse_angle(row[mapping["angle"]], row_number, errors)
+        angle = _parse_angle(row[mapping["angle"]], row_number, errors, decimal_separator)
 
         if "sample_name" in mapping and not _is_blank(row[mapping["sample_name"]]):
             sample_name = str(row[mapping["sample_name"]]).strip()
@@ -238,7 +240,8 @@ def parse_measurement_file(path, *, sheet_name=0,
 
     preview.sample_name = sample_names[0] if sample_names else Path(path).stem
     if len(sample_names) > 1:
-        preview.warnings.append(RowError(1, "文件中出现多个样品名称，已取第一个", "sample_name"))
+        preview.errors.append(RowError(1, "文件中出现多个样品名称，请分开导入：" +
+                                      "、".join(sample_names), "sample_name"))
     if len(methods) == 1:
         preview.method = methods.pop()
     elif len(methods) > 1:

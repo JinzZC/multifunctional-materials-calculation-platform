@@ -29,9 +29,13 @@ def set_cell_value(cell, value):
 
 def append_safe_row(ws, values):
     """追加一行，并对其中的外部文本应用安全写入规则。"""
-    values = list(values)
-    ws.append(values)
-    row_number = ws.max_row
-    for column, value in enumerate(values, 1):
-        set_cell_value(ws.cell(row_number, column), value)
-    return row_number
+    # 仅对可能被识别为公式的文本显式指定单元格类型。
+    # append 自动定位新行，不再为每一行遍历整张表计算 max_row。
+    from openpyxl.cell import WriteOnlyCell
+
+    row = []
+    for value in values:
+        if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
+            value = set_cell_value(WriteOnlyCell(ws), value)
+        row.append(value)
+    ws.append(row)

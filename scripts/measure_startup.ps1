@@ -1,22 +1,22 @@
-# Measure packaged EXE startup time (until its window appears).
-# Uses a temp database via FT_DB_PATH; never touches real user data.
+# Measure packaged startup to the first event-loop callback, without showing a window.
+# The packaged measurement entry point isolates settings, database and logs.
 param([Parameter(Mandatory=$true)][string]$ExePath)
 $ErrorActionPreference = 'Stop'
-$verifyDb = Join-Path $env:TEMP 'fiber_verify.db'
-Remove-Item $verifyDb -ErrorAction SilentlyContinue
-$env:FT_DB_PATH = $verifyDb
-$p = Start-Process -FilePath $ExePath -PassThru
+$checks = Get-Content -LiteralPath 'dist/package-checks.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+$digest = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
+if ($checks.sha256 -notcontains $digest) { throw 'RUN_VERIFY_EXE_FIRST' }
+$marker = Join-Path $env:TEMP ('fiber-start-' + [guid]::NewGuid().ToString('N') + '.ready')
 $sw = [Diagnostics.Stopwatch]::StartNew()
+$p = Start-Process -FilePath $ExePath -ArgumentList @('--measure-startup', ('"' + $marker + '"')) -PassThru -WindowStyle Hidden
 do {
-    Start-Sleep -Milliseconds 100
-    $p.Refresh()          # Process 对象属性是缓存的，必须刷新
-} while (-not $p.HasExited -and $p.MainWindowHandle -eq 0 -and $sw.ElapsedMilliseconds -lt 30000)
+    Start-Sleep -Milliseconds 20
+    $p.Refresh()
+} while (-not $p.HasExited -and -not (Test-Path -LiteralPath $marker) -and $sw.ElapsedMilliseconds -lt 30000)
 $sw.Stop()
-$ms = $sw.ElapsedMilliseconds
-if ($p.HasExited) {
-    Write-Output ("startup_ms: FAILED (process exited, code " + $p.ExitCode + ")")
-} else {
-    Write-Output ("startup_ms: " + $ms)
+if (-not $p.WaitForExit(5000)) {
     Stop-Process -Id $p.Id -Force
+    throw 'STARTUP_TIMEOUT'
 }
-Write-Output ("db_created: " + (Test-Path $verifyDb))
+if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $marker)) { throw 'STARTUP_FAILED' }
+Remove-Item -LiteralPath $marker
+Write-Output ("startup_ms: " + $sw.ElapsedMilliseconds)

@@ -119,15 +119,9 @@ def median_ranks(n: int) -> list:
 def weibull_fit(strengths, rank_method: str = "hazen") -> WeibullResult:
     """对强度序列做 2 参数 Weibull 拟合，返回 m、σ₀、R² 及变换后的数据。"""
     values = [float(s) for s in strengths]
-    if len(values) < 2:
-        raise ValueError("数据量不足，Weibull 分析至少需要 2 个数据点")
-    if any(not math.isfinite(s) or s <= 0 for s in values):
-        raise ValueError("强度值必须为正数")
-
+    _check_strengths(values)
     sorted_strengths = sorted(values)
     n = len(sorted_strengths)
-    if sorted_strengths[0] == sorted_strengths[-1]:
-        raise ValueError("数据全部相等，无法进行 Weibull 拟合（无分散性）")
     f_hat = plotting_positions(n, rank_method)
     x = np.log(sorted_strengths)
     y = np.log(-np.log(1.0 - np.asarray(f_hat)))
@@ -232,6 +226,9 @@ def _check_strengths(values) -> None:
         raise ValueError("强度值必须为正数")
     if min(values) == max(values):
         raise ValueError("数据全部相等，无法进行 Weibull 拟合（无分散性）")
+    lo, hi = math.log(min(values)), math.log(max(values))
+    if hi - lo <= np.finfo(float).eps * max(abs(lo), abs(hi), 1.0) * len(values):
+        raise ValueError("强度数据离散程度过小，无法可靠区分对数坐标")
 
 
 def _build_transformed(sorted_s, gamma: float, rank_method: str = "hazen") -> tuple:
@@ -272,7 +269,14 @@ def weibull_fit_mle(strengths, rank_method: str = "hazen") -> WeibullResult:
     return WeibullResult(
         m=m, sigma0=sigma0, r2=r2, strengths_sorted=sorted_s,
         median_ranks=f_hat, x=x.tolist(), y=y.tolist(), gamma=0.0, steps=steps,
-        rank_method=rank_method)
+        rank_method=rank_method, fit_label="二参数极大似然")
+
+
+def fit_weibull(strengths, method="lsq", rank_method="hazen"):
+    methods = {"lsq": weibull_fit, "mle": weibull_fit_mle, "mle3p": weibull_fit_3p}
+    if method not in methods:
+        raise ValueError(f"未知 Weibull 拟合方法 {method!r}")
+    return methods[method](strengths, rank_method)
 
 
 def weibull_fit_3p(strengths, rank_method: str = "hazen") -> WeibullResult:
@@ -285,6 +289,8 @@ def weibull_fit_3p(strengths, rank_method: str = "hazen") -> WeibullResult:
     """
     values = [float(s) for s in strengths]
     _check_strengths(values)
+    if len(set(values)) < 3:
+        raise ValueError("三参数 Weibull 至少需要 3 个不同的有效强度值")
     sorted_s = sorted(values)
     s = np.asarray(sorted_s, dtype=float)
     n = len(s)
@@ -341,16 +347,18 @@ def weibull_fit_3p(strengths, rank_method: str = "hazen") -> WeibullResult:
     m, sigma0, gamma = float(v[0]), float(v[1]), float(v[2])
 
     # 退化防护：γ 逼近最小强度或模数过小时退回 2 参数
-    if (not converged and iters >= 200) or gamma >= 0.75 * s_min or m < 0.05:
-        r = weibull_fit(values, rank_method)
-        r.steps.insert(0, "3 参数拟合无稳定解（γ 趋于最小强度），已退回 2 参数最小二乘：")
+    if not converged or gamma >= 0.75 * s_min or m < 0.05 or np.linalg.matrix_rank(jac) < 3:
+        r = seed
+        reason = "未收敛" if not converged else "参数不稳定或无法独立确定"
+        r.fallback_reason = f"三参数拟合{reason}，已退回二参数最小二乘"
+        r.steps.insert(0, r.fallback_reason)
         return r
 
     gamma = max(gamma, 0.0)
     x, y, f_hat_l = _build_transformed(sorted_s, gamma, rank_method)
     y_pred = m * x - m * math.log(sigma0)
     r2 = _fit_r2(y, y_pred)
-    r2_lsq = weibull_fit(values, rank_method).r2
+    r2_lsq = seed.r2
     steps = [
         f"计算过程（3 参数 Weibull，{rank_method_label(rank_method)} 非线性最小二乘）",
         "分布：F(σ) = 1 − exp(−((σ−γ)/σ₀)^m)，γ 为位置参数（强度下限）",
@@ -365,4 +373,4 @@ def weibull_fit_3p(strengths, rank_method: str = "hazen") -> WeibullResult:
     return WeibullResult(
         m=m, sigma0=sigma0, r2=r2, strengths_sorted=sorted_s,
         median_ranks=f_hat_l, x=x.tolist(), y=y.tolist(), gamma=gamma, steps=steps,
-        rank_method=rank_method)
+        rank_method=rank_method, fit_label="三参数非线性最小二乘")

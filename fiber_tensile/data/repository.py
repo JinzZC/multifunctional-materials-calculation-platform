@@ -8,7 +8,7 @@ import math
 import sqlite3
 from typing import Sequence
 
-from ..core.formulas import compute_strength
+from ..core.formulas import compute_strength, sample_strength
 from ..core.models import VALID_FORCE_UNITS, VALID_MODES, Batch, Sample
 from ..core.units import force_to_cn
 
@@ -47,11 +47,12 @@ def _insert_batch(conn: sqlite3.Connection, batch: Batch) -> int:
 def _sample_rows(batch_id: int, batch: Batch, samples: Sequence[Sample]) -> list[tuple]:
     rows = []
     for i, s in enumerate(samples):
+        if batch.mode == "textile" and s.density_gcm3 is not None and s.density_gcm3 != batch.density:
+            raise ValueError(f"第 {i + 1} 条数据的密度 {s.density_gcm3} 与批次密度 "
+                             f"{batch.density if batch.density is not None else '未填写'} 不一致，请新建批次")
         if s.force_unit not in VALID_FORCE_UNITS:
             raise ValueError(f"第 {i + 1} 条数据的强力单位无效：{s.force_unit!r}")
-        force_cn = force_to_cn(s.breaking_force, s.force_unit)
-        strength, strength_mpa = compute_strength(
-            batch.mode, force_cn, s.diameter_um, s.linear_density_dtex, batch.density)
+        strength, strength_mpa = sample_strength(s, batch.mode, batch.density)
         rows.append((
             batch_id, s.sample_no, s.breaking_force, s.force_unit,
             s.diameter_um, s.linear_density_dtex,

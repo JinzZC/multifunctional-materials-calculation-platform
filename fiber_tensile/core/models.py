@@ -68,7 +68,7 @@ class WeibullResult:
     """Weibull 拟合结果（2 参数或 3 参数）。
 
     m：Weibull 模数（形状参数，无量纲）；
-    sigma0：特征强度（尺度参数，失效概率 63.2% 处），单位与输入强度一致；
+    sigma0：尺度参数，失效概率约 63.2% 对应强度 gamma + sigma0；
     gamma：位置参数（3 参数 Weibull），2 参数时为 0；
     x：ln(σ−γ)（3 参数）或 ln(σ)（2 参数）。
     """
@@ -84,6 +84,8 @@ class WeibullResult:
     steps: list = field(default_factory=list)   # 计算过程（MLE/3 参数用）
     rank_method: str = "hazen"                 # Weibull 绘图位置方法
     strength_unit: str = ""                   # 空值表示调用方的原始强度单位
+    fit_label: str = "二参数最小二乘"
+    fallback_reason: str = ""
 
 
 @dataclass

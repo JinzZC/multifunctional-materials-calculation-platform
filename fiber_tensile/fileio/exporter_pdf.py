@@ -24,7 +24,7 @@ def _p(text, style) -> "Paragraph":
     return Paragraph(_html.escape(str(text)), style)
 
 
-def export_pdf_report(path, batch, analysis=None, weibull=None) -> None:
+def export_pdf_report(path, batch, analysis=None, weibull=None, *, fit_error='') -> None:
     """导出一个批次的 PDF 报告。analysis/weibull 由调用方计算后传入。"""
     from io import BytesIO
 
@@ -59,7 +59,8 @@ def export_pdf_report(path, batch, analysis=None, weibull=None) -> None:
 
     spec = get_mode_spec(batch.mode)
     unit = spec.strength_unit
-    weibull_error = "无法进行 Weibull 分析（至少需要 2 个有效且不完全相同的强度值）"
+    from ..config import APP_VERSION
+    weibull_error = fit_error or "无法进行 Weibull 分析（至少需要 2 个有效且不完全相同的强度值）"
     if weibull is not None:
         try:
             weibull = weibull_in_gpa(weibull, unit, batch.density)
@@ -115,9 +116,12 @@ def export_pdf_report(path, batch, analysis=None, weibull=None) -> None:
     story.append(_p("三、Weibull 分析结果", h2_style))
     if weibull is not None:
         kv_rows = [
+            ("软件版本", APP_VERSION),
+            ("拟合方法", weibull.fallback_reason or weibull.fit_label),
+            ("63.2% 强度(GPa)", f"{weibull.sigma0 + weibull.gamma:.6g}"),
             ["排序概率方法", rank_method_label(weibull.rank_method)],
             ["Weibull 模数 m", f"{weibull.m:.4f}"],
-            ["特征强度 σ₀(GPa)", f"{weibull.sigma0:.6g}"],
+            ["尺度 σ₀(GPa)" if weibull.gamma else "特征强度 σ₀(GPa)", f"{weibull.sigma0:.6g}"],
             ["位置参数 γ(GPa)", f"{weibull.gamma:.6g}"],
             ["横坐标 X", weibull_x_label(weibull)],
             ["拟合直线 y = m·x+a", f"m = {weibull.m:.6g}，a = {weibull_intercept(weibull):.6g}"],

@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 import csv
 import re
-import tempfile
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +18,7 @@ SUPPORTED_SUFFIXES = {".xlsx", ".xlsm", ".csv", ".txt", ".tsv"}
 DELIMITED_SUFFIXES = {".csv", ".txt", ".tsv"}
 SOURCE_HEADERS = ("来源文件夹", "来源文件", "来源工作表", "原始行号")
 EXCEL_MAX_ROWS = 1_048_576
+STREAM_CELL_THRESHOLD = 100_000
 SAMPLE_NAME_ALIASES = {
     "样品", "样品名", "样品名称", "试样", "试样名", "试样名称", "样本名", "样本名称",
     "sample", "samplename", "sample_name", "specimen", "specimenname",
@@ -64,6 +64,7 @@ class MergeResult:
     rows: list[list] = field(default_factory=list)
     statuses: list[FileStatus] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    source_paths: tuple[str, ...] = ()
 
     @property
     def successful_sheets(self) -> int:
@@ -121,7 +122,20 @@ def merge_workbooks(paths: Iterable[str | os.PathLike], options: MergeOptions | 
     # 保留该参数用于后续支持相对路径显示；当前始终记录完整目录，避免同名目录混淆。
     _ = base_folders
 
+    def extract_one(reader, *args):
+        # 工作表读完才提交行、列顺序和警告，异常不污染后续合并。
+        stage = MergeResult()
+        rows, names, orders = [], {}, []
+        reader(*args, opts, stage, rows, names, orders, is_cancelled)
+        records.extend(rows)
+        for key, name in names.items():
+            display_names.setdefault(key, name)
+        key_orders.extend(orders)
+        result.statuses.extend(stage.statuses)
+        result.warnings.extend(stage.warnings)
+
     paths = list(paths)
+    result.source_paths = tuple(str(Path(p).resolve()) for p in paths)
     for file_index, raw_path in enumerate(paths, 1):
         _check_cancelled(is_cancelled)
         path = Path(raw_path).resolve()
@@ -129,8 +143,7 @@ def merge_workbooks(paths: Iterable[str | os.PathLike], options: MergeOptions | 
             progress_callback(file_index - 1, len(paths), path.name)
         if path.suffix.lower() in DELIMITED_SUFFIXES:
             try:
-                _extract_delimited(path, opts, result, records, display_names, key_orders,
-                                   is_cancelled)
+                extract_one(_extract_delimited, path)
             except MergeCancelled:
                 raise
             except Exception as exc:
@@ -178,8 +191,7 @@ def merge_workbooks(paths: Iterable[str | os.PathLike], options: MergeOptions | 
                 ws = wb[sheet_name]
                 formula_ws = formula_wb[sheet_name] if formula_wb is not None else None
                 try:
-                    _extract_sheet(path, ws, formula_ws, opts, result, records,
-                                   display_names, key_orders, is_cancelled)
+                    extract_one(_extract_sheet, path, ws, formula_ws)
                 except MergeCancelled:
                     raise
                 except Exception as exc:
@@ -505,45 +517,83 @@ def _prepare_headers(values: list[object], mappings=()) -> tuple[list[str], list
 
 
 def export_merged_workbook(path: str | os.PathLike, result: MergeResult,
-                           max_rows_per_sheet: int = EXCEL_MAX_ROWS) -> None:
+                           max_rows_per_sheet: int = EXCEL_MAX_ROWS, *,
+                           is_cancelled=None, progress_callback=None) -> None:
     """原子写出合并结果和处理日志，避免中途失败留下不完整文件。"""
     from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Font, PatternFill
-    from openpyxl.utils import get_column_letter
-    from ..fileio.excel_safe import append_safe_row
+    from ..fileio.atomic import atomic_write
 
     target = Path(path)
     if target.suffix.lower() != ".xlsx":
         target = target.with_suffix(".xlsx")
+    if any(target.resolve() == Path(source) for source in result.source_paths):
+        raise ValueError("导出文件不能覆盖源文件")
     if not result.headers or not result.rows:
         raise ValueError("没有可导出的合并数据")
     if max_rows_per_sheet < 2 or max_rows_per_sheet > EXCEL_MAX_ROWS:
         raise ValueError(f"每个工作表行数必须在 2 到 {EXCEL_MAX_ROWS:,} 之间")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    def write(temporary):
+        streaming = len(result.rows) * len(result.headers) >= STREAM_CELL_THRESHOLD
+        book = Workbook(write_only=streaming)
+        try:
+            try:
+                _write_sheets(book, result, max_rows_per_sheet - 1, is_cancelled, progress_callback)
+                _check_cancelled(is_cancelled)
+            except Exception:
+                # 只写模式先收尾 XML 临时流，外层 atomic_write 会丢弃未完成的工作簿。
+                if streaming and book.worksheets:
+                    book.save(temporary)
+                raise
+            if progress_callback:
+                progress_callback(len(result.rows), len(result.rows), "生成工作簿")
+            book.save(temporary)
+            _check_cancelled(is_cancelled)
+        finally:
+            book.close()
 
-    wb = Workbook(write_only=False)
+    atomic_write(target, write)
+
+
+def _write_sheets(book, result, capacity, is_cancelled, progress_callback):
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from ..fileio.excel_safe import append_safe_row, set_cell_value
+
     fill = PatternFill("solid", fgColor="1F4E78")
-    data_capacity = max_rows_per_sheet - 1
-    sheet_count = (len(result.rows) + data_capacity - 1) // data_capacity
-    for sheet_index in range(sheet_count):
-        ws = wb.active if sheet_index == 0 else wb.create_sheet()
-        ws.title = "合并数据" if sheet_index == 0 else f"合并数据_{sheet_index + 1}"
-        append_safe_row(ws, result.headers)
-        start = sheet_index * data_capacity
-        for row in result.rows[start:start + data_capacity]:
-            append_safe_row(ws, row)
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = ws.dimensions
-        for cell in ws[1]:
-            cell.font = Font(color="FFFFFF", bold=True)
-            cell.fill = fill
-            cell.alignment = Alignment(horizontal="center")
-        for idx, header in enumerate(result.headers, 1):
-            ws.column_dimensions[get_column_letter(idx)].width = min(
-                max(len(header) + 2, 12), 32)
+    font = Font(color="FFFFFF", bold=True)
+    center = Alignment(horizontal="center")
 
-    log = wb.create_sheet("合并日志")
-    append_safe_row(log, ["状态", "文件路径", "工作表", "提取行数", "列数", "说明"])
+    def sheet(title, headers, count):
+        ws = book.create_sheet(title)
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{count + 1}"
+        cells = []
+        for idx, header in enumerate(headers, 1):
+            ws.column_dimensions[get_column_letter(idx)].width = min(max(len(header) + 2, 12), 32)
+            cell = set_cell_value(WriteOnlyCell(ws), header)
+            cell.font, cell.fill, cell.alignment = font, fill, center
+            cells.append(cell)
+        ws.append(cells)
+        return ws
+
+    if not book.write_only:
+        book.remove(book.active)
+    sheet_count = (len(result.rows) + capacity - 1) // capacity
+    for page in range(sheet_count):
+        start = page * capacity
+        stop = min(start + capacity, len(result.rows))
+        title = "合并数据" if page == 0 else f"合并数据_{page + 1}"
+        ws = sheet(title, result.headers, stop - start)
+        for i in range(start, stop):
+            if i % 500 == 0:
+                _check_cancelled(is_cancelled)
+                if progress_callback:
+                    progress_callback(i, len(result.rows), "写入数据")
+            append_safe_row(ws, result.rows[i])
+
+    log_count = len(result.statuses) + len(result.warnings) + int(sheet_count > 1)
+    log = sheet("合并日志", ["状态", "文件路径", "工作表", "提取行数", "列数", "说明"], log_count)
     for status in result.statuses:
         append_safe_row(log, [status.status, status.path, status.sheet, status.rows,
                               status.columns, status.message])
@@ -552,22 +602,6 @@ def export_merged_workbook(path: str | os.PathLike, result: MergeResult,
     if sheet_count > 1:
         append_safe_row(log, ["信息", "", "", "", "",
                               f"数据超过单表容量，已拆分为 {sheet_count} 个数据工作表"])
-    log.freeze_panes = "A2"
-    log.auto_filter.ref = log.dimensions
-    for cell in log[1]:
-        cell.font = Font(color="FFFFFF", bold=True)
-        cell.fill = fill
-
-    fd, temp_name = tempfile.mkstemp(prefix="excel_merge_", suffix=".xlsx",
-                                     dir=str(target.parent))
-    os.close(fd)
-    try:
-        wb.save(temp_name)
-        os.replace(temp_name, target)
-    finally:
-        wb.close()
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
 
 
 def _normalise_header(value: str) -> str:

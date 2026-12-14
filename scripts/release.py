@@ -28,6 +28,33 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verified_build(dist, commit):
+    """Require a fresh packaged self-test bound to both EXEs and this commit."""
+    dist = Path(dist)
+    checks = dist / "package-checks.json"
+    if not checks.is_file():
+        raise ValueError("缺少双 EXE 自检记录，请先运行 scripts/verify_exe.ps1")
+    rows = json.loads(checks.read_text(encoding="utf-8-sig"))
+    folder = dist / APP_NAME / f"{APP_NAME}.exe"
+    portable = dist / f"{APP_NAME}单文件版.exe"
+    if len(rows) != 2 or {row.get("sha256") for row in rows} != {sha256(folder), sha256(portable)}:
+        raise ValueError("构建产物与自检摘要不一致")
+    for row in rows:
+        if (row.get("version") != APP_VERSION or row.get("commit") != commit
+                or row.get("dirty") is not False):
+            raise ValueError("自检版本、提交号或工作区状态不符合发布要求")
+    return folder, portable
+
+
+def check_prepared(paths, executables):
+    folder, portable = executables
+    with zipfile.ZipFile(paths[0]) as archive:
+        with archive.open(f"{APP_NAME}/{APP_NAME}.exe") as handle:
+            zipped = hashlib.file_digest(handle, "sha256").hexdigest()
+    if zipped != sha256(folder) or sha256(paths[1]) != sha256(portable):
+        raise ValueError("附件与已自检的 EXE 不一致")
+
+
 def prepare(dist):
     dist = Path(dist)
     folder = dist / APP_NAME
@@ -82,18 +109,23 @@ def remote_release(repo):
 
 
 def verify_assets(paths, release):
+    if missing_assets(paths, release):
+        raise ValueError("远程附件数量不符合预期")
+
+
+def missing_assets(paths, release):
+    names = [asset["name"] for asset in release["assets"]]
+    if len(names) != len(set(names)) or not set(names).issubset(NAMES):
+        raise ValueError("目标发布已有附件与预期不符，停止上传")
     if release.get("tagName") != f"v{APP_VERSION}":
         raise ValueError("远程标签与应用版本不一致")
-    assets = release["assets"]
-    if len(assets) != len(NAMES) or {a["name"] for a in assets} != set(NAMES):
-        raise ValueError("远程附件名称或数量不符合预期")
-    by_name = {a["name"]: a for a in assets}
-    for path in paths:
-        asset = by_name[path.name]
-        if (asset.get("state") != "uploaded"
-                or asset.get("size") != path.stat().st_size
+    by_name = {path.name: path for path in paths}
+    for asset in release["assets"]:
+        path = by_name[asset["name"]]
+        if (asset.get("state") != "uploaded" or asset.get("size") != path.stat().st_size
                 or asset.get("digest") != f"sha256:{sha256(path)}"):
-            raise ValueError(f"远程附件未完成上传、大小或 SHA-256 不一致：{path.name}")
+            raise ValueError(f"已有附件与本地的大小、状态或 SHA-256 不一致：{path.name}")
+    return [path for path in paths if path.name not in names]
 
 
 def main():
@@ -103,16 +135,22 @@ def main():
     parser.add_argument("--repo", default=REPO)
     args = parser.parse_args()
     if args.action == "prepare":
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        verified_build(args.dist, commit)
         print(prepare(args.dist))
         return
     paths = local_assets(args.dist / f"release-v{APP_VERSION}")
     release = remote_release(args.repo)
     if args.action == "upload":
-        if release["assets"]:
-            raise ValueError("目标发布已有附件，停止上传以避免替换或混用已有版本")
-        subprocess.run(["gh", "release", "upload", f"v{APP_VERSION}",
-                        *map(str, paths), "--repo", args.repo], check=True)
-        release = remote_release(args.repo)
+        missing = missing_assets(paths, release)
+        if missing:
+            commit = subprocess.check_output(
+                ["gh", "api", f"repos/{args.repo}/commits/v{APP_VERSION}", "--jq", ".sha"],
+                text=True).strip()
+            check_prepared(paths, verified_build(args.dist, commit))
+            subprocess.run(["gh", "release", "upload", f"v{APP_VERSION}",
+                            *map(str, missing), "--repo", args.repo], check=True)
+            release = remote_release(args.repo)
     verify_assets(paths, release)
     print("Release verified: names, count, sizes and SHA-256 match.")
 

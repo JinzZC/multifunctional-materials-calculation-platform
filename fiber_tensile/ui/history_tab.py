@@ -12,9 +12,10 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ..core.formulas import recalculated_batch
 from ..core.models import MODE_FILAMENT, MODE_LABELS, MODE_TEXTILE, strength_unit_label
 from ..core.statistics import batch_statistics
-from ..core.weibull import weibull_fit, weibull_fit_3p, weibull_fit_mle, weibull_in_gpa
+from ..core.weibull import fit_weibull, weibull_in_gpa
 from ..data.repository import (
     delete_batch, get_batch, get_strengths, list_batches, recalculate_batch,
 )
@@ -30,12 +31,7 @@ logger = logging.getLogger(__name__)
 def _fit_weibull_with_preferences(strengths: list, mode: str, density=None):
     fit_method = prefs.weibull_fit_method()
     rank_method = prefs.weibull_rank_method()
-    if fit_method == "mle":
-        result = weibull_fit_mle(strengths, rank_method)
-    elif fit_method == "mle3p":
-        result = weibull_fit_3p(strengths, rank_method)
-    else:
-        result = weibull_fit(strengths, rank_method)
+    result = fit_weibull(strengths, fit_method, rank_method)
     return weibull_in_gpa(result, strength_unit_label(mode), density)
 
 
@@ -147,6 +143,7 @@ class HistoryTab(QWidget):
             buttons.addWidget(b)
         buttons.addStretch(1)
         root.addLayout(buttons)
+        root.addWidget(QLabel("批次对比和报告按统计分析页当前的拟合与排序设置重算。"))
 
         self._update_button_states()
 
@@ -201,8 +198,8 @@ class HistoryTab(QWidget):
         headers = ["编号", "断裂强力", "单位",
                    "直径(μm)" if mode == MODE_FILAMENT else "线密度(dtex)",
                    "密度(g/cm³)", f"强度({unit})", "强度(MPa)", "备注", "测试日期"]
-        self._detail_table.setHorizontalHeaderLabels(headers)
         self._detail_table.setColumnCount(len(headers))
+        self._detail_table.setHorizontalHeaderLabels(headers)
         self._detail_table.setRowCount(len(b.samples))
         for r, s in enumerate(b.samples):
             dim = s.diameter_um if mode == MODE_FILAMENT else s.linear_density_dtex
@@ -239,18 +236,25 @@ class HistoryTab(QWidget):
             QMessageBox.warning(self, "无法对比", "请选择相同模式的批次进行对比。")
             return
         payload = []
+        notices = []
         for b in selected:
             batch = get_batch(self._conn, b.id)
             strengths = get_strengths(self._conn, b.id)
             try:
                 stats = batch_statistics(strengths)
-            except ValueError:
+            except ValueError as exc:
+                notices.append(f"{batch.batch_name}：{exc}")
                 continue
             try:
                 weibull = _fit_weibull_with_preferences(strengths, batch.mode, batch.density)
-            except ValueError:
+                if weibull.fallback_reason:
+                    notices.append(f"{batch.batch_name}：{weibull.fallback_reason}")
+            except ValueError as exc:
+                notices.append(f"{batch.batch_name} 未绘图：{exc}")
                 weibull = None
             payload.append((batch, stats, weibull))
+        if notices:
+            QMessageBox.information(self, "按当前设置重算的对比结果", "\n".join(notices))
         if len(payload) < 2:
             QMessageBox.warning(self, "无法对比", "所选批次数据不足，无法对比。")
             return
@@ -291,9 +295,8 @@ class HistoryTab(QWidget):
         if len(selected) != 1:
             return
         batch = get_batch(self._conn, selected[0].id)
-        strengths = get_strengths(self._conn, selected[0].id)
         export_batch_report(
-            self, batch, strengths, kind,
+            self, batch, kind,
             fit_method=prefs.weibull_fit_method(),
             rank_method=prefs.weibull_rank_method(),
         )
@@ -303,7 +306,11 @@ class HistoryTab(QWidget):
         selected = self._selected_batches()
         if len(selected) != 1:
             return
-        batch = get_batch(self._conn, selected[0].id)
+        try:
+            batch = recalculated_batch(get_batch(self._conn, selected[0].id))
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法导出", str(exc))
+            return
         mode = batch.mode
         unit = strength_unit_label(mode)
         headers = ["编号", "断裂强力", "强力单位",
@@ -313,10 +320,9 @@ class HistoryTab(QWidget):
         for s in batch.samples:
             dim = s.diameter_um if mode == MODE_FILAMENT else s.linear_density_dtex
             rows.append([
-                s.sample_no or "", f"{s.breaking_force:g}", s.force_unit, f"{dim:g}",
-                f"{batch.density:g}" if batch.density is not None else "",
-                f"{s.strength:.6g}" if s.strength is not None else "",
-                f"{s.strength_mpa:.6g}" if s.strength_mpa is not None else "",
+                s.sample_no or "", s.breaking_force, s.force_unit, dim,
+                batch.density,
+                s.strength, s.strength_mpa,
                 s.remark or "", s.test_date or "",
             ])
         save_csv_dialog(self, f"{batch.batch_name}_数据", headers, rows)

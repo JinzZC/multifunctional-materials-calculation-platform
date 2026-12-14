@@ -90,11 +90,11 @@ def _check_components(points) -> None:
                 f"大于总表面张力（{p.gamma_total:g}）")
 
 
-def _r2(observed: np.ndarray, predicted: np.ndarray) -> float:
+def _r2(observed: np.ndarray, predicted: np.ndarray) -> float | None:
     ss_res = float(np.sum((observed - predicted) ** 2))
     ss_tot = float(np.sum((observed - observed.mean()) ** 2))
-    if ss_tot == 0:
-        return 1.0
+    if np.ptp(observed) == 0 or ss_tot == 0:
+        return None
     return 1.0 - ss_res / ss_tot
 
 
@@ -164,7 +164,9 @@ def compute_owrk(points: list) -> SurfaceEnergyResult:
                  "2×√γ_L^d 与 2×√γ_L^p），最小二乘求解：")
     steps.append("   系数表 = " + str([[round(v, 4) for v in row] for row in a.tolist()])
                  + "，右侧值 = " + str([round(v, 4) for v in c.tolist()]))
-    x, *_ = np.linalg.lstsq(a, c, rcond=None)
+    x, _, rank, _ = np.linalg.lstsq(a, c, rcond=None)
+    if rank < 2:
+        raise ValueError("OWRK 无法独立确定两个分量，请选用极性比例不同的液体")
     xd, xp = float(x[0]), float(x[1])
     steps.append(f"③ 解得 √γ_S^d = {xd:.4f}，√γ_S^p = {xp:.4f}")
     if xd < 0 or xp < 0:
@@ -176,7 +178,7 @@ def compute_owrk(points: list) -> SurfaceEnergyResult:
     steps.append(f"④ 平方还原：γ_S^d = {gamma_d:.2f} mN/m，γ_S^p = {gamma_p:.2f} mN/m")
     steps.append(f"⑤ 总表面能：γ_S = γ_S^d + γ_S^p = {gamma_d + gamma_p:.2f} mN/m")
     r2 = _r2(c, a @ x)
-    steps.append(f"⑥ 拟合优度 R² = {r2:.4f}")
+    steps.append(f"⑥ 拟合优度 R² = {r2:.4f}" if r2 is not None else "⑥ 观测值无变化，R² 未定义")
     per = _per_liquid_geometric(points, gamma_d, gamma_p)
     steps.append("⑦ 各液体的界面能与粘附功（γ_SL = γ_S + γ_L − 2×√(γ_S^d×γ_L^d) "
                  "− 2×√(γ_S^p×γ_L^p)，W_A = γ_L×(1+cosθ)）：")
@@ -235,11 +237,13 @@ def compute_wu(points: list) -> SurfaceEnergyResult:
             g = float(np.dot(f, d))
             dd = float(np.dot(d, d))
             if dd < 1e-14:
-                break
+                raise ValueError("Wu 法导数过小，无法确定参数")
             step = -g / dd
             v += step
             if abs(step) < _STEP_TOL:
                 break
+        else:
+            raise ValueError("Wu 法一维求解未收敛，请检查液体组合")
         steps.append(f"② {name} 一维 Gauss-Newton 迭代 {iters} 次")
         return max(v, 0.0)
 
@@ -256,19 +260,20 @@ def compute_wu(points: list) -> SurfaceEnergyResult:
         gp = solve_1d(lambda gp: np.array(target(0.0, gp)), "γ_S^p",
                       start=seed_vals[1])
     else:
-        # 2 维 Gauss-Newton（数值 Jacobian + 步长阻尼防穿越负象限）
+        # 2 维 Gauss-Newton（解析 Jacobian + 步长阻尼防穿越负象限）
         v = np.array([max(seed_vals[0], 1e-6), max(seed_vals[1], 1e-6)])
         iters = 0
         converged = False
         step_norm = float("nan")
         for iters in range(1, _MAX_ITER + 1):
             f = np.array(target(v[0], v[1]))
-            jac = np.zeros((len(points), 2))
-            for j in range(2):
-                vh = v.copy()
-                vh[j] += 1e-6
-                jac[:, j] = (np.array(target(vh[0], vh[1])) - f) / 1e-6
-            step = np.linalg.lstsq(jac, -f, rcond=None)[0]
+            # 对 -4vL/(v+L) 求导，避免差分误差导致步长无法收敛。
+            jac = np.array([[-4 * (p.gamma_d / (v[0] + p.gamma_d)) ** 2,
+                             -4 * (p.gamma_p / (v[1] + p.gamma_p)) ** 2]
+                            for p in points])
+            step, _, rank, _ = np.linalg.lstsq(jac, -f, rcond=None)
+            if rank < 2:
+                raise ValueError("Wu 法无法独立确定两个分量，请调整液体组合")
             alpha = 1.0
             v_new = v + step
             for _ in range(12):
@@ -287,8 +292,7 @@ def compute_wu(points: list) -> SurfaceEnergyResult:
         if converged:
             steps.append(f"② 二维 Gauss-Newton 迭代 {iters} 次收敛（步长 < {_STEP_TOL:g}）")
         else:
-            steps.append(f"② 达到最大迭代次数 {_MAX_ITER} 次"
-                         f"（末次步长 {step_norm:.2e}，取当前最优解）")
+            raise ValueError(f"Wu 法迭代 {iters} 次未收敛，末次步长 {step_norm:.2e}")
 
     residual = np.abs(np.asarray(target(gd, gp)))
     c = np.array([p.gamma_total * (1.0 + math.cos(math.radians(p.angle_deg)))
@@ -304,7 +308,7 @@ def compute_wu(points: list) -> SurfaceEnergyResult:
     steps.append(f"⑤ 总表面能：γ_S = γ_S^d + γ_S^p = {gamma_d + gamma_p:.2f} mN/m")
     c_pred = c - np.array(target(gamma_d, gamma_p))
     r2 = _r2(c, c_pred)
-    steps.append(f"⑥ 拟合优度 R² = {r2:.4f}")
+    steps.append(f"⑥ 拟合优度 R² = {r2:.4f}" if r2 is not None else "⑥ 观测值无变化，R² 未定义")
     per = _per_liquid_harmonic(points, gamma_d, gamma_p)
     steps.append("⑦ 各液体的界面能与粘附功（γ_SL = γ_S + γ_L "
                  "− 4×⟨γ_S^d×γ_L^d|γ_S^d+γ_L^d⟩ − 4×⟨γ_S^p×γ_L^p|γ_S^p+γ_L^p⟩，"
@@ -348,6 +352,8 @@ def compute_fowkes(points: list) -> SurfaceEnergyResult:
 def compute_zisman(points: list) -> SurfaceEnergyResult:
     x = np.array([p.gamma_total for p in points])
     y = np.array([math.cos(math.radians(p.angle_deg)) for p in points])
+    if np.ptp(x) <= np.finfo(float).eps * max(abs(x)) * len(x):
+        raise ValueError("Zisman 法要求至少两种不同的表面张力")
     slope, intercept = np.polyfit(x, y, 1)
     steps = [f"计算过程（Zisman 法，{len(points)} 个数据点）",
              "① 每个液体一个数据点（γ_L, cosθ）："]
@@ -438,4 +444,8 @@ def compute_surface_energy(method: str, points: list) -> SurfaceEnergyResult:
         raise ValueError(f"{spec.label}最多允许 {spec.max_points} 种液体（当前 {len(points)} 种）")
     _check_angle(points)
     _check_components(points)
-    return spec.compute(list(points))
+    result = spec.compute(list(points))
+    if any(v is not None and not math.isfinite(v) for v in (
+            result.gamma_total, result.gamma_c, result.gamma_d, result.gamma_p, result.r2)):
+        raise ValueError("表面能计算结果无效，请检查输入范围和液体组合")
+    return result

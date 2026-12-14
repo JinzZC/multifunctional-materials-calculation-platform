@@ -1,6 +1,7 @@
 """Sixth navigation module: batch import, adjustable fits, comparison and history."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -293,7 +294,7 @@ class MechanicalTab(QWidget):
             return
         self._dirty = bool(self._selected())
         if self._dirty:
-            self._status.setText("参数已修改。请点击“将参数应用到所选曲线”；图和表仍显示上次分析结果。")
+            self._status.setText(f"参数已修改。请点击“{self._recalc_button.text()}”。图和表仍显示上次分析结果。")
         self._buttons()
 
     def _selected(self):
@@ -301,10 +302,16 @@ class MechanicalTab(QWidget):
 
     def _buttons(self):
         busy = self._thread is not None
-        selected = bool(self._selected())
+        count = len(self._selected())
+        selected = count > 0
         self._parameters.setEnabled(not busy)
-        self._import_button.setEnabled(not busy)
-        self._mapping_button.setEnabled(not busy)
+        multi = count > 1
+        for field in (self._source, self._section, *self._dims.values(), self._fracture,
+                      self._name, self._remark, self._date, self._target):
+            field.setEnabled(not multi)
+        self._recalc_button.setText("仅批量应用拟合方式和区间" if multi else "将参数应用到所选曲线")
+        self._import_button.setEnabled(not busy and not multi)
+        self._mapping_button.setEnabled(not busy and not multi)
         self._table.setEnabled(not busy)
         self._tabs.setEnabled(not busy)
         for button in [self._save_button, *self._export_buttons]:
@@ -359,7 +366,7 @@ class MechanicalTab(QWidget):
 
     def _add_entry(self, entry):
         self._entries.append(entry)
-        self._render_table()
+        self._render_table(len(self._entries) - 1)
 
     def _finished(self):
         thread = self._thread
@@ -377,10 +384,11 @@ class MechanicalTab(QWidget):
             self._thread.requestInterruption()
             self._status.setText("将在当前文件处理完成后取消。")
 
-    def _render_table(self):
+    def _render_table(self, start=0):
         self._table.blockSignals(True)
         self._table.setRowCount(len(self._entries))
-        for i, e in enumerate(self._entries):
+        for i in range(start, len(self._entries)):
+            e = self._entries[i]
             r = e["result"]
             source_label = {"strain": "实测应变", "extension": "实测伸长", "crosshead": "表观"}[e["spec"].source]
             values = [e["name"], f"{MODES[e['spec'].mode]} · {source_label}", f"{r.modulus_gpa:.6g}",
@@ -393,6 +401,10 @@ class MechanicalTab(QWidget):
     def _selection_changed(self):
         indices = self._selected()
         self._dirty = False
+        if len(indices) > 1:
+            self._loading = True
+            self._fracture.setValue(0)
+            self._loading = False
         if len(indices) == 1:
             e = self._entries[indices[0]]
             self._loading = True
@@ -418,7 +430,8 @@ class MechanicalTab(QWidget):
 
     def _show_results(self, entries):
         from .exporters import grouped_statistics
-        self._status.setText(f"已选 {len(entries)} 条曲线。图最多显示前20条；完整数据保留用于导出。")
+        self._status.setText(f"已选 {len(entries)} 条曲线。多选仅应用拟合方式和区间，"
+                             "保留各自尺寸、断裂点和备注。图最多显示前 20 条。")
         if len(entries) == 1:
             self._status.setText("单条曲线：阴影为拟合区间。可在曲线上双击选取断裂点，再点击应用参数确认。")
         lines = []
@@ -439,19 +452,18 @@ class MechanicalTab(QWidget):
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
         from ..ui.weibull_plot import ChineseNavigationToolbar
         from .plotting import build_figure
-        if self._canvas:
-            self._canvas.hide()
-            self._toolbar.hide()
-            self._plot_layout.removeWidget(self._canvas)
-            self._plot_layout.removeWidget(self._toolbar)
-            self._canvas.deleteLater()
-            self._toolbar.deleteLater()
         self._placeholder.hide()
-        self._canvas = FigureCanvasQTAgg(build_figure(entries))
-        self._toolbar = ChineseNavigationToolbar(self._canvas, self)
-        self._plot_layout.addWidget(self._toolbar)
-        self._plot_layout.addWidget(self._canvas, 1)
-        self._canvas.mpl_connect("button_press_event", self._pick_fracture_point)
+        if self._canvas is None:
+            self._canvas = FigureCanvasQTAgg(build_figure(entries))
+            self._toolbar = ChineseNavigationToolbar(self._canvas, self)
+            self._plot_layout.addWidget(self._toolbar)
+            self._plot_layout.addWidget(self._canvas, 1)
+            self._canvas.mpl_connect("button_press_event", self._pick_fracture_point)
+        else:
+            build_figure(entries, self._canvas.figure)
+            self._toolbar.update()
+            self._canvas.show()
+            self._toolbar.show()
         self._canvas.draw_idle()
 
     def _pick_fracture_point(self, event):
@@ -478,12 +490,18 @@ class MechanicalTab(QWidget):
                 raise ValueError("请逐条确认断裂点，不能将同一点号批量套用到不同曲线。")
             for i in indices:
                 old = self._entries[i]
-                if old["spec"].source != spec.source:
-                    raise ValueError("变形来源已改变，请重新导入文件并确认单位；不能直接重新解释已有数据。")
-                updated = {**old, "spec": spec, "result": analyze(old["x"], old["force"], spec),
-                           "remark": self._remark.text(), "test_date": self._date.date().toString("yyyy-MM-dd")}
-                if len(indices) == 1:
-                    updated["name"] = self._name.text().strip() or old["name"]
+                updated = dict(old)
+                if len(indices) > 1:
+                    applied = replace(old["spec"], fit_mode=spec.fit_mode,
+                                      fit_lo=spec.fit_lo, fit_hi=spec.fit_hi)
+                else:
+                    if old["spec"].source != spec.source:
+                        raise ValueError("变形来源已改变，请重新导入文件并确认单位；不能直接重新解释已有数据。")
+                    applied = spec
+                    updated.update(name=self._name.text().strip() or old["name"],
+                                   remark=self._remark.text(),
+                                   test_date=self._date.date().toString("yyyy-MM-dd"))
+                updated.update(spec=applied, result=analyze(old["x"], old["force"], applied))
                 updated.pop("saved_id", None)
                 updated.pop("saved_app_version", None)
                 updated.pop("saved_algorithm_version", None)
@@ -523,6 +541,7 @@ class MechanicalTab(QWidget):
         self._selection_changed()
 
     def refresh_history(self, *_):
+        self._history.clearSelection()
         self._history_rows = list_entries(self._conn, self._search.text())
         self._history.setRowCount(len(self._history_rows))
         for i, row in enumerate(self._history_rows):
@@ -535,13 +554,20 @@ class MechanicalTab(QWidget):
 
     def _load_history(self):
         try:
-            for index in self._history.selectionModel().selectedRows():
+            indices = self._history.selectionModel().selectedRows()
+            if not indices:
+                return
+            if self._dirty:
+                raise ValueError("请先应用当前参数，避免丢失编辑。")
+            for index in indices:
                 record_id = self._history_rows[index.row()]["id"]
-                if not any(e.get("saved_id") == record_id for e in self._entries):
+                target = next((i for i, e in enumerate(self._entries)
+                               if e.get("saved_id") == record_id), None)
+                if target is None:
+                    target = len(self._entries)
                     self._add_entry(load_entry(self._conn, record_id))
             self._tabs.setCurrentIndex(0)
-            if self._entries:
-                self._table.selectRow(len(self._entries) - 1)
+            self._table.selectRow(target)
         except Exception as exc:
             QMessageBox.warning(self, "读取失败", str(exc))
 

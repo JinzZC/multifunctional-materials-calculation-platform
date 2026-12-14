@@ -10,7 +10,7 @@ from ..data.search import search_all
 
 
 class GlobalSearchDialog(QDialog):
-    navigate_requested = Signal(int)
+    navigate_requested = Signal(object)
 
     def __init__(self, conn, parent=None):
         super().__init__(parent)
@@ -26,7 +26,7 @@ class GlobalSearchDialog(QDialog):
         row.addWidget(self._query, 1)
         row.addWidget(button)
         root.addLayout(row)
-        self._status = QLabel("可搜索纤维批次、接触角、单丝曲线和复合材料历史记录。")
+        self._status = QLabel("可搜索纤维批次、接触角、单丝曲线、复合材料和通用拉伸历史记录。")
         root.addWidget(self._status)
         self._table = QTableWidget(0, 4)
         self._table.setHorizontalHeaderLabels(["模块", "名称", "说明", "创建时间"])
@@ -38,7 +38,7 @@ class GlobalSearchDialog(QDialog):
         self._table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self._table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         root.addWidget(self._table, 1)
-        hint = QLabel("双击结果可切换到对应功能模块。")
+        hint = QLabel("双击结果定位到对应的历史记录。")
         hint.setStyleSheet("color: #526579;")
         root.addWidget(hint)
         button.clicked.connect(self._search)
@@ -60,5 +60,5 @@ class GlobalSearchDialog(QDialog):
 
     def _open_result(self, row: int, _column: int) -> None:
         if 0 <= row < len(self._results):
-            self.navigate_requested.emit(self._results[row].module_index)
+            self.navigate_requested.emit(self._results[row])
             self.accept()

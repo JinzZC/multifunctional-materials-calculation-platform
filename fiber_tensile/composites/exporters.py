@@ -11,8 +11,7 @@ def _build_sections(calc_type, sample_name, inputs, result_steps, result_pairs,
                     remark, test_date):
     info = [("样品名称", sample_name), ("计算类型", _TYPE_LABELS[calc_type]),
             ("测试日期", test_date or "—"), ("备注", remark or "—")]
-    input_rows = [(k, f"{v:g}" if isinstance(v, float) else str(v))
-                  for k, v in inputs.items()]
+    input_rows = list(inputs.items())
     return info, input_rows, result_pairs, result_steps
 
 
@@ -40,7 +39,9 @@ def export_excel_report(path, calc_type, sample_name, inputs,
         row += 1
         for k, v in pairs:
             ws.cell(row, 1, k).font = Font(bold=True)
-            set_cell_value(ws.cell(row, 2), v)
+            cell = set_cell_value(ws.cell(row, 2), v)
+            if isinstance(v, float):
+                cell.number_format = "0.00%" if k == "孔隙率 V_v" else "0.00####"
             row += 1
         row += 1
     c = ws.cell(row, 1, "计算过程")
@@ -94,10 +95,15 @@ def export_pdf_report(path, calc_type, sample_name, inputs,
     story = [p("复合材料基础计算报告", title),
              p(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
                ParagraphStyle("meta", parent=body, alignment=1, fontSize=9))]
+    def display(k, v):
+        if isinstance(v, float):
+            return f"{v:.2%}" if k == "孔隙率 V_v" else f"{v:.8g}"
+        return v
+
     for sec_name, pairs in (("一、样品信息", info), ("二、输入参数", input_rows),
                             ("三、计算结果", result_pairs)):
         story.append(p(sec_name, h2))
-        story.append(Table([[p(k), p(v)] for k, v in pairs],
+        story.append(Table([[p(k), p(display(k, v))] for k, v in pairs],
                            colWidths=[6 * cm, 9 * cm], style=grid))
     story.append(p("四、计算过程", h2))
     for line in steps:

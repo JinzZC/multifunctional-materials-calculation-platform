@@ -26,6 +26,7 @@ class ImportSettingsDialog(QDialog):
         self._fields = fields
         self._header_aliases = tuple(header_aliases)
         self._show_force_unit = show_force_unit
+        self._show_decimal = namespace in ("fiber", "curve", "surface")
         self._combos: dict[str, QComboBox] = {}
         self.setWindowTitle("导入设置与字段映射")
         self.resize(680, 620)
@@ -67,6 +68,12 @@ class ImportSettingsDialog(QDialog):
             self._unit.addItem(unit, unit)
         if self._show_force_unit:
             form.addRow("默认强力单位：", self._unit)
+        if self._show_decimal:
+            self._decimal = QComboBox()
+            self._decimal.addItem("自动（1,234 按千分位）", "auto")
+            self._decimal.addItem("小数逗号（1,234 = 1.234）", ",")
+            self._decimal.addItem("小数点（允许千分位）", ".")
+            form.addRow("数字格式：", self._decimal)
         root.addLayout(form)
 
         tip = QLabel(
@@ -151,6 +158,7 @@ class ImportSettingsDialog(QDialog):
                 key: combo.currentData() for key, combo in self._combos.items()
                 if combo.currentData()
             },
+            **({"decimal_separator": self._decimal.currentData()} if self._show_decimal else {}),
             "default_force_unit": self._unit.currentData() if self._show_force_unit else None,
         }
 
@@ -166,6 +174,8 @@ class ImportSettingsDialog(QDialog):
         if isinstance(header, int):
             self._header_spin.setValue(header)
         self._unit.setCurrentIndex(max(self._unit.findData(rule.get("default_force_unit")), 0))
+        if self._show_decimal:
+            self._decimal.setCurrentIndex(max(self._decimal.findData(rule.get("decimal_separator")), 0))
         # 列选项在 _reload_columns 后才存在，暂存以便恢复。
         self._pending_mapping = dict(rule.get("column_mapping") or {})
 

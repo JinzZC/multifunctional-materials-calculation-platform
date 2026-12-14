@@ -320,6 +320,17 @@ def main() -> int:
     sample_col = em._result.headers.index("样品名称")
     assert em._result.rows[0][sample_col] == "样品2"
     assert em._preview.rowCount() == 2 and em._btn_export.isEnabled()
+    from fiber_tensile.excel_merger.ui import _ExportWorker
+    merged_path = _test_root / "merged.xlsx"
+    em._start_worker(_ExportWorker(merged_path, em._result))
+    export_loop = QEventLoop()
+    em._thread.finished.connect(export_loop.quit)
+    export_loop.exec()
+    merged = openpyxl.load_workbook(merged_path, read_only=True)
+    assert merged.active.max_row == 3
+    merged.close()
+    em._set_all_checked(False)
+    assert not em._btn_export.isEnabled() and em._result is None
 
     # 10. 单丝曲线分析：平台校正（含 0.5mm 平台的合成曲线）
     ct = win.curve_tab

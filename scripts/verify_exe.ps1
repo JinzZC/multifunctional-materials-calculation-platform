@@ -1,6 +1,11 @@
 # Verify both packaged variants against synthetic data and temporary settings.
 param([string]$ExePath)
 $ErrorActionPreference = 'Stop'
+$expectedVersion = py -3 -c "from fiber_tensile.config import APP_VERSION; print(APP_VERSION)"
+if ($LASTEXITCODE -ne 0) { throw 'VERSION_LOOKUP_FAILED' }
+$expectedCommit = git rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw 'COMMIT_LOOKUP_FAILED' }
+$checks = @()
 $executables = @()
 if ($ExePath) {
     $executables = @((Resolve-Path -LiteralPath $ExePath).Path)
@@ -24,10 +29,23 @@ foreach ($executable in $executables) {
     if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resultFile)) {
         throw ('Verification failed: ' + $executable)
     }
-    $result = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
+    $result = Get-Content -LiteralPath $resultFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($result.version -ne $expectedVersion -or $result.build.commit -ne $expectedCommit) {
+        throw ('Unexpected version or commit: ' + $executable)
+    }
     if (-not $result.database_isolated -or -not $result.settings_isolated -or $result.navigation -ne 6 -or $result.exports.Count -ne 3 -or -not $result.weibull_gpa -or $result.weibull_line_points -ne 100) {
         throw ('Incomplete verification: ' + $executable)
     }
+    $checks += [ordered]@{
+        version = $result.version
+        commit = $result.build.commit
+        dirty = $result.build.dirty
+        sha256 = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     Write-Output ('VERIFIED: ' + $executable)
     Get-Content -LiteralPath $resultFile
+}
+if (-not $ExePath) {
+    if ($checks.Count -ne 2) { throw 'EXPECTED_BOTH_VARIANTS' }
+    $checks | ConvertTo-Json | Set-Content -LiteralPath 'dist/package-checks.json' -Encoding UTF8
 }

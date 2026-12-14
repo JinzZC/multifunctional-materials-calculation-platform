@@ -45,7 +45,9 @@ def get_curve_analysis(conn: sqlite3.Connection, cid: int) -> tuple:
 
 
 def list_curve_analyses(conn: sqlite3.Connection, keyword: str | None = None) -> list:
-    sql = "SELECT * FROM fiber_curves WHERE 1=1"
+    sql = ("SELECT id, sample_name, diameter_um, gauge_length_mm, fit_lo, fit_hi, "
+           "e_gpa, strength_mpa, elongation_pct, toe_eps_pct, r2, remark, test_date, "
+           "created_at FROM fiber_curves WHERE 1=1")
     params: list = []
     if keyword:
         sql += " AND sample_name LIKE ?"

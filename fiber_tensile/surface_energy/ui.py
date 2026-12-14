@@ -533,7 +533,8 @@ class SurfaceEnergyTab(QWidget):
                             if key != "default_force_unit"}
         if preview.errors:
             lines = "\n".join(f"第 {e.row_number} 行：{e.message}" for e in preview.errors)
-            QMessageBox.warning(self, "部分数据有误", f"以下行未导入：\n{lines}")
+            QMessageBox.warning(self, "文件未导入", f"请修正以下问题后重新导入：\n{lines}")
+            return
         if not preview.points:
             return
         # 表格非空时让用户选择导入方式，避免两份样品的数据混算
@@ -544,9 +545,13 @@ class SurfaceEnergyTab(QWidget):
                         "新导入的数据如何处理？")
             btn_replace = box.addButton("清空后导入", QMessageBox.DestructiveRole)
             btn_append = box.addButton("追加到末尾", QMessageBox.AcceptRole)
+            current = self._edit_sample_name.text().strip()
+            if current and current != preview.sample_name:
+                btn_append.setEnabled(False)
+                box.setInformativeText("样品名称不同，仅允许替换，不能追加。")
             box.addButton("取消", QMessageBox.RejectRole)
             box.exec()
-            if box.clickedButton() is None or box.clickedButton().text() == "取消":
+            if box.clickedButton() not in (btn_replace, btn_append):
                 return
             if box.clickedButton() is btn_replace:
                 self._table.setRowCount(0)
@@ -568,12 +573,12 @@ class SurfaceEnergyTab(QWidget):
             combo.currentTextChanged.connect(
                 lambda text, row=r: self._fill_row_from_library(row, text))
             self._table.setCellWidget(r, COL_NAME, combo)
-            self._table.setItem(r, COL_GAMMA, QTableWidgetItem(f"{p.gamma_total:g}"))
+            self._table.setItem(r, COL_GAMMA, QTableWidgetItem(str(p.gamma_total)))
             self._table.setItem(r, COL_GD,
-                                QTableWidgetItem(f"{p.gamma_d:g}" if p.gamma_d is not None else ""))
+                                QTableWidgetItem(str(p.gamma_d) if p.gamma_d is not None else ""))
             self._table.setItem(r, COL_GP,
-                                QTableWidgetItem(f"{p.gamma_p:g}" if p.gamma_p is not None else ""))
-            self._table.setItem(r, COL_ANGLE, QTableWidgetItem(f"{p.angle_deg:g}"))
+                                QTableWidgetItem(str(p.gamma_p) if p.gamma_p is not None else ""))
+            self._table.setItem(r, COL_ANGLE, QTableWidgetItem(str(p.angle_deg)))
         QMessageBox.information(self, "导入完成",
                                 f"已导入 {len(preview.points)} 行液体数据，请检查后点「计算并保存」。")
 
@@ -683,10 +688,10 @@ class SurfaceEnergyTab(QWidget):
             QMessageBox.warning(self, "导出失败", str(e))
             return
         headers = ["液体名称", "γ_L(mN/m)", "γ^d(mN/m)", "γ^p(mN/m)", "接触角(°)"]
-        rows = [[p.liquid_name, f"{p.gamma_total:g}",
-                 f"{p.gamma_d:g}" if p.gamma_d is not None else "",
-                 f"{p.gamma_p:g}" if p.gamma_p is not None else "",
-                 f"{p.angle_deg:g}"] for p in points]
+        rows = [[p.liquid_name, str(p.gamma_total),
+                 str(p.gamma_d) if p.gamma_d is not None else "",
+                 str(p.gamma_p) if p.gamma_p is not None else "",
+                 str(p.angle_deg)] for p in points]
         save_csv_dialog(self, f"{row['sample_name']}_接触角数据", headers, rows)
 
 

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QRadioButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ..core.formulas import sample_strength
 from ..core.models import Batch, Sample
 from ..core.modes import MODES, get_mode_spec
 from ..core.units import force_to_cn
@@ -83,6 +84,7 @@ class EntryTab(QWidget):
         self._spin_density = QDoubleSpinBox()
         self._spin_density.setRange(0, 10.0)
         self._spin_density.setDecimals(4)
+        self._spin_density.setKeyboardTracking(False)
         self._spin_density.setSpecialValueText("不填")
         self._edit_remark = QLineEdit()
         form.addRow("批次名称：", self._edit_batch_name)
@@ -180,7 +182,7 @@ class EntryTab(QWidget):
         self._spin_density.valueChanged.connect(self._update_preview)
         self._edit_batch_name.textChanged.connect(self._save_draft)
         self._edit_fiber_type.textChanged.connect(self._save_draft)
-        self._spin_density.valueChanged.connect(self._save_draft)
+        self._spin_density.valueChanged.connect(self._density_changed)
         self._edit_remark.textChanged.connect(self._save_draft)
         self._btn_add.clicked.connect(self._add_sample)
         self._btn_import.clicked.connect(self._import_file)
@@ -236,6 +238,25 @@ class EntryTab(QWidget):
             if strength_mpa is not None:
                 text += f"（≈ {strength_mpa:,.2f} MPa）"
         self._lbl_preview.setText(text)
+
+    def _density_changed(self):
+        if self._restoring_draft:
+            return
+        if self._pending:
+            self._refresh_pending()
+            self.data_changed.emit()
+        self._save_draft()
+
+    def _refresh_pending(self):
+        density = self._spin_density.value() or None
+        mode = self._mode()
+        for row, sample in enumerate(self._pending):
+            sample.strength, sample.strength_mpa = sample_strength(sample, mode, density)
+            if row < self._table.rowCount():
+                self._table.item(row, 3).setText(f"{density:g}" if density is not None else "—")
+                self._table.item(row, 4).setText(f"{sample.strength:,.2f}")
+            else:
+                self._append_table_row(sample, density)
 
     def _update_table_headers(self) -> None:
         spec = self._spec()
@@ -435,9 +456,7 @@ class EntryTab(QWidget):
             self._edit_remark.setText(str(draft.get("remark", "")))
             self._pending = samples
             self._counter = max(int(draft.get("counter", 1)), len(samples) + 1)
-            density = self._spin_density.value() or None
-            for sample in samples:
-                self._append_table_row(sample, density)
+            self._refresh_pending()
             self.restored_draft_count = len(samples)
         except (TypeError, ValueError):
             prefs.clear_entry_draft()

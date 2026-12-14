@@ -39,7 +39,7 @@ powershell -NoProfile -File scripts/verify_exe.ps1
 py -3 scripts/release.py prepare
 ```
 
-该命令从现有 `dist` 产物生成 `dist/release-v<版本号>/`，包含带版本号的英文 ZIP、便携 EXE 和 `SHA256SUMS.txt`。ZIP 内保留中文程序名；已有输出目录不会被覆盖。版本号读取自 `fiber_tensile/config.py`。准备附件不会重新构建，发布前须确认构建产物来自目标版本。
+该命令从现有 `dist` 产物生成 `dist/release-v<版本号>/`，包含带版本号的英文 ZIP、便携 EXE 和 `SHA256SUMS.txt`。ZIP 内保留中文程序名，已有输出目录不会被覆盖。正式发布请从干净的 Git 工作区构建。构建时嵌入提交号和工作区状态，双 EXE 自检会在 `dist/package-checks.json` 记录版本、提交号和文件摘要。准备附件时核对当前提交与这两份 EXE，上传时再与远端标签指向的提交及待上传文件核对。
 
 在 GitHub 创建对应标签的空附件 Release 后，使用已登录的 GitHub CLI 上传：
 
@@ -49,4 +49,4 @@ py -3 scripts/release.py upload
 py -3 scripts/release.py verify
 ```
 
-上传工具拒绝替换已有附件；核验严格检查三个附件的名称、数量、大小和 GitHub 提供的 SHA-256。若上传中断，应先检查远程已上传附件再处理；工具不会自动删除附件。现有 v0.4.1 的无版本号英文附件继续保留，这套命名规则用于后续发布。
+上传工具拒绝替换已有附件。若上传中断，再次运行会核对已有附件的名称、状态、大小和 GitHub 提供的 SHA-256，仅在全部匹配时补传缺少的文件。已有附件不一致时会停止。既有版本保持不变。

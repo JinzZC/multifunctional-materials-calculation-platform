@@ -45,7 +45,8 @@ class CurveAnalysisTab(QWidget):
         self._conn = conn
         self._canvas = None
         self._toolbar = None
-        self._last = None      # (disp_mm, force_n, result, fit_lo, fit_hi)
+        self._raw = None
+        self._last = None
         self._build_ui()
         self._connect_signals()
         self.refresh_history()
@@ -105,6 +106,7 @@ class CurveAnalysisTab(QWidget):
         self._btn_import = QPushButton("导入曲线文件…")
         self._btn_import_advanced = QPushButton("自定义映射导入…")
         self._btn_save = QPushButton("保存分析结果")
+        self._btn_save.setEnabled(False)
         self._btn_save.setStyleSheet("font-weight: bold;")
         btn_col.addWidget(self._btn_import)
         btn_col.addWidget(self._btn_import_advanced)
@@ -216,7 +218,9 @@ class CurveAnalysisTab(QWidget):
                         if key != "default_force_unit"}
         while True:
             try:
-                disp_raw, force_raw = parse_curve_file(path, **settings)
+                disp_raw, force_raw = parse_curve_file(
+                    path, disp_unit=self._combo_disp_unit.currentText(),
+                    force_unit=self._combo_force_unit.currentText(), **settings)
                 break
             except ImportFileError as e:
                 box = QMessageBox(self)
@@ -254,6 +258,7 @@ class CurveAnalysisTab(QWidget):
         self._analyze(disp, force, raw=(disp_raw, force_raw))
 
     def _analyze(self, disp_mm, force_n, raw=None) -> None:
+        self._raw = raw if raw is not None else (disp_mm, force_n)
         try:
             result = analyze_curve(
                 disp_mm, force_n, self._spin_diameter.value(),
@@ -262,6 +267,11 @@ class CurveAnalysisTab(QWidget):
         except ValueError as e:
             # 非模态错误提示（参数拖动过程中不弹窗打断）
             self._last = None
+            self._btn_save.setEnabled(False)
+            self._txt_process.clear()
+            if self._canvas is not None:
+                self._canvas.fig.clear()
+                self._canvas.draw_idle()
             self._lbl_error.setText(str(e))
             self._lbl_error.setVisible(True)
             self._lbl_e.setText("弹性模量 E：—")
@@ -270,17 +280,16 @@ class CurveAnalysisTab(QWidget):
             self._lbl_toe.setText("平台段应变（已校正）：—")
             self._lbl_r2.setText("拟合优度 R²：—")
             return
-        self._last = (raw if raw is not None else (disp_mm, force_n), result,
+        self._btn_save.setEnabled(True)
+        self._last = (self._raw, result,
                       self._spin_fit_lo.value(), self._spin_fit_hi.value())
         self._lbl_error.setVisible(False)
         self._show_result(result)
 
     def _reanalyze(self, *args) -> None:
         """参数/单位调整后自动重算（已有曲线时）。"""
-        if self._last is None:
-            return
-        (disp_raw, force_raw), _, _, _ = self._last
-        self._analyze_raw(disp_raw, force_raw)
+        if self._raw is not None:
+            self._analyze_raw(*self._raw)
 
     def _show_result(self, result) -> None:
         self._lbl_e.setText(f"弹性模量 E = {result.e_gpa:.2f} GPa")
@@ -448,5 +457,4 @@ class CurveAnalysisTab(QWidget):
             QMessageBox.warning(self, "导出失败", str(e))
             return
         headers = ["位移(mm)", "力(N)"]
-        rows = [[f"{x:g}", f"{y:g}"] for x, y in points]
-        save_csv_dialog(self, f"{row['sample_name']}_拉伸曲线", headers, rows)
+        save_csv_dialog(self, f"{row['sample_name']}_拉伸曲线", headers, points)

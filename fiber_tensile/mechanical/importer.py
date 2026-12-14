@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-from ..fileio.importer import read_table
+from ..fileio.importer import header_unit, read_table
 
 FIELDS = (("x", "变形 / 工程应变 *"), ("force", "总力 / 载荷 *"))
 FORCE_UNITS = {"N": 1.0, "kN": 1000.0, "cN": .01, "mN": .001}
@@ -52,12 +52,12 @@ def read_curve(path, *, source, x_unit, force_unit, sheet_name=0,
     if mapping["x"] == mapping["force"]:
         raise ValueError("变形与力不能映射到同一列")
     for key, unit in (("x", x_unit), ("force", force_unit)):
-        match = re.search(r"[([]([^()\[\]]+)[)\]]", norm(mapping[key]))
-        if match and match.group(1) in {norm(u) for u in (*X_UNITS, *FORCE_UNITS)} and match.group(1) != norm(unit):
-            raise ValueError(f"列名 {mapping[key]} 的单位与所选 {unit} 不一致")
+        header_unit(mapping[key], X_UNITS if key == "x" else FORCE_UNITS, unit)
     x, force, errors = [], [], []
     start = int(frame.attrs.get("header_row", 1))
     for offset, (_, row) in enumerate(frame.iterrows(), start + 1):
+        if row.isna().all():
+            continue
         try:
             values = []
             for key in ("x", "force"):

@@ -24,9 +24,9 @@ from ..batch_center.ui import BatchCenterTab
 from ..config import APP_NAME, APP_VERSION, asset_path, default_db_path
 from ..curve_analysis.ui import CurveAnalysisTab
 from ..mechanical.ui import MechanicalTab
-from ..data.maintenance import backup_database, suggested_backup_name
+from ..data.maintenance import backup_database, suggested_backup_name, verify_backup
 from ..excel_merger.ui import ExcelMergerTab
-from ..fileio.diagnostics import create_diagnostic_zip
+from ..fileio.diagnostics import create_diagnostic_zip, log_summary
 from ..surface_energy.ui import SurfaceEnergyTab
 from . import prefs
 from .analysis_tab import AnalysisTab
@@ -104,6 +104,7 @@ class MainWindow(QMainWindow):
         f_layout = QVBoxLayout(fiber_page)
         f_layout.setContentsMargins(0, 0, 0, 0)
         fiber_tabs = QTabWidget()
+        self._fiber_tabs = fiber_tabs
         self.entry_tab = EntryTab(conn)
         self.analysis_tab = AnalysisTab(conn)
         self.history_tab = HistoryTab(conn)
@@ -164,6 +165,10 @@ class MainWindow(QMainWindow):
         act_backup.setShortcut("Ctrl+Shift+B")
         act_backup.triggered.connect(self._backup_database)
         file_menu.addAction(act_backup)
+        self.backup_error = ""
+        act_check = QAction("自动备份状态与试恢复…", self)
+        act_check.triggered.connect(self._check_backup)
+        file_menu.addAction(act_check)
         act_diagnostics = QAction("生成诊断包…", self)
         act_diagnostics.triggered.connect(self._create_diagnostics)
         file_menu.addAction(act_diagnostics)
@@ -205,6 +210,33 @@ class MainWindow(QMainWindow):
             return
         QMessageBox.information(self, "备份完成", f"数据库一致性备份已保存：\n{output}")
 
+    def _check_backup(self):
+        db = Path(self._db_path)
+        folder = db.parent / "backups"
+        latest = max(folder.glob(f"{db.stem}-自动-????????.db"), default=None)
+        status = "最近自动备份：未找到"
+        if latest and latest.is_file():
+            stamp = datetime.fromtimestamp(latest.stat().st_mtime)
+            status = f"最近自动备份：{stamp:%Y-%m-%d %H:%M:%S}\n{latest.name}"
+        if self.backup_error:
+            status += "\n本次自动备份失败：" + self.backup_error
+        if QMessageBox.question(self, "自动备份状态", status +
+                "\n默认保留最近 14 份。是否选择备份进行只读试恢复？\n不会替换当前数据库。") != QMessageBox.Yes:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择备份", str(folder), "SQLite (*.db *.sqlite *.sqlite3)")
+        if not path:
+            return
+        try:
+            version, counts = verify_backup(path)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            QMessageBox.warning(self, "备份核验失败", str(exc))
+            return
+        names = {"batches": "纤维批次", "samples": "试样", "se_measurements": "表面能",
+                 "se_liquid_points": "接触角测量点", "se_liquids": "液体库",
+                 "fiber_curves": "单丝曲线", "cm_calcs": "复合材料", "mechanical_curves": "通用拉伸"}
+        QMessageBox.information(self, "试恢复通过", f"数据库结构 v{version}，完整性和外键检查通过。\n" +
+                                "\n".join(f"{names[t]}　{n} 条" for t, n in counts.items()))
+
     def _create_diagnostics(self) -> None:
         start = prefs.last_dir() or str(Path(self._db_path).parent)
         name = f"多功能计算平台-诊断包-{datetime.now():%Y%m%d-%H%M%S}.zip"
@@ -215,7 +247,20 @@ class MainWindow(QMainWindow):
         prefs.set_last_dir(str(Path(path).parent))
         log_path = Path(self._db_path).parent / "app.log"
         try:
-            output = create_diagnostic_zip(path, self._conn, log_path)
+            summary = log_summary(log_path)
+            include = False
+            if summary:
+                box = QMessageBox(self)
+                box.setWindowTitle("诊断包内容")
+                box.setText("默认仅包含环境和记录数。是否附加按小时、级别汇总的日志条数？")
+                box.setDetailedText(summary)
+                box.setStandardButtons(QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+                box.setDefaultButton(QMessageBox.No)
+                answer = box.exec()
+                if answer == QMessageBox.Cancel:
+                    return
+                include = answer == QMessageBox.Yes
+            output = create_diagnostic_zip(path, self._conn, log_path if include else None)
         except Exception as exc:
             logger.exception("生成诊断包失败")
             QMessageBox.critical(self, "生成失败", str(exc))
@@ -226,8 +271,35 @@ class MainWindow(QMainWindow):
 
     def _show_global_search(self) -> None:
         dialog = GlobalSearchDialog(self._conn, self)
-        dialog.navigate_requested.connect(self._nav.setCurrentRow)
+        dialog.navigate_requested.connect(self._locate_record)
         dialog.exec()
+
+    def _locate_record(self, result):
+        if result.module_index == 0 and result.module == "纤维拉伸强度":
+            tab = self.history_tab
+            tab._reset_filters()
+            table = tab._batch_table
+            ids = [batch.id for batch in tab._batches]
+        else:
+            tab = {0: self.curve_tab, 1: self.surface_tab, 2: self.composites_tab,
+                   5: self.mechanical_tab}[result.module_index]
+            if tab is self.mechanical_tab:
+                tab._search.clear()
+            tab.refresh_history()
+            table = tab._history
+            ids = [row["id"] for row in tab._history_rows]
+        table.clearSelection()
+        if result.record_id not in ids:
+            QMessageBox.information(self, "未找到记录", "记录可能已删除，请重新搜索。")
+            return
+        self._nav.setCurrentRow(result.module_index)
+        if result.module_index == 0:
+            self._fiber_tabs.setCurrentWidget(tab)
+        elif tab is self.mechanical_tab:
+            tab._tabs.setCurrentIndex(1)
+        index = ids.index(result.record_id)
+        table.selectRow(index)
+        table.scrollToItem(table.item(index, 0))
 
     def _show_background_settings(self) -> None:
         if BackgroundSettingsDialog(self).exec() == QDialog.Accepted:

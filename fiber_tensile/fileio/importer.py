@@ -53,6 +53,7 @@ class ImportPreview:
     total_rows: int = 0                             # 数据行总数（不含表头）
     valid_rows: int = 0
     batch_from_file: str | None = None              # 文件"批次"列唯一值时预填批次名
+    density: float | None = None
     inferred_mode: str | None = None
     header_row: int = 1                            # 实际表头行（1-based）
     sheet_name: str | None = None
@@ -61,7 +62,8 @@ class ImportPreview:
 
 def _normalize(text: str) -> str:
     """NFKC 归一（全角→半角）+ 去空白 + 小写。"""
-    return unicodedata.normalize("NFKC", text).strip().lower().replace(" ", "")
+    return (unicodedata.normalize("NFKC", text).strip().lower().replace(" ", "")
+            .replace("[", "(").replace("]", ")"))
 
 
 _ALIAS_MAP = {_normalize(a): key for _, aliases, key in _COLUMN_SPECS for a in aliases}
@@ -88,14 +90,24 @@ def _is_blank(v) -> bool:
     return isinstance(v, str) and not v.strip()
 
 
-def parse_decimal_text(text: str) -> str:
-    """数字文本归一：逗号后只有 1-2 位数字视为欧式小数（0,5→0.5、12,34→12.34），
-    否则逗号按千分位剔除（1,234→1234）。"""
+def parse_decimal_text(text: str, separator: str = "auto") -> str:
+    """自动模式兼容旧模板；零开头的 0,125 不可能是规范的千分位。"""
     import re
 
     t = unicodedata.normalize("NFKC", text).strip().replace(" ", "")
-    if re.fullmatch(r"\d+,\d{1,2}", t):
+    if separator == ",":
+        if "." in t:
+            raise ValueError("指定了小数逗号")
         return t.replace(",", ".")
+    if separator not in ("auto", "."):
+        raise ValueError("无效小数分隔符")
+    if "," not in t:
+        return t
+    if separator == "auto" and re.fullmatch(
+            r"[+-]?(?:0,\d+|\d+,\d{1,2}|\d+,\d{4,})(?:[eE][+-]?\d+)?", t):
+        return t.replace(",", ".")
+    if not re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", t):
+        raise ValueError("数字分隔符不明确")
     return t.replace(",", "")
 
 
@@ -106,7 +118,7 @@ def _parse_text(raw) -> str | None:
     return text or None
 
 
-def _parse_number(raw, column: str, row_number: int, errors: list) -> float | None:
+def _parse_number(raw, column: str, row_number: int, errors: list, separator="auto") -> float | None:
     """解析正数。支持千分位逗号、全角数字；失败记入 errors 并返回 None。"""
     if raw is None or (isinstance(raw, str) and not raw.strip()) \
             or (isinstance(raw, float) and math.isnan(raw)):
@@ -116,7 +128,7 @@ def _parse_number(raw, column: str, row_number: int, errors: list) -> float | No
         value = float(raw)
     else:
         try:
-            value = float(parse_decimal_text(str(raw)))
+            value = float(parse_decimal_text(str(raw), separator))
         except ValueError:
             errors.append(RowError(row_number, f"{column}不是有效数字", column, raw))
             return None
@@ -256,10 +268,12 @@ def read_table(path, *, sheet_name=0, header_row: int | str | None = "auto",
                 sep = "," if suffix == ".csv" else "\t" if suffix == ".tsv" else None
                 raw = pd.read_csv(
                     BytesIO(data), encoding=enc, dtype=object, header=None,
-                    sep=sep, engine="python" if sep is None else "c")
+                    skip_blank_lines=False, sep=sep, engine="python" if sep is None else "c")
                 break
             except UnicodeDecodeError:
                 continue
+            except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+                raise ImportFileError(f"无法解析文本表格，请检查分隔符和列数：{exc}") from exc
         else:
             raise ImportFileError("无法识别文件编码（尝试了 UTF-8 与 GB18030）")
     else:
@@ -284,26 +298,46 @@ def read_table(path, *, sheet_name=0, header_row: int | str | None = "auto",
     return frame.reset_index(drop=True)
 
 
-def _force_unit_from_header(header) -> str | None:
-    text = _normalize(str(header))
-    if "(mn)" in text or "毫牛" in text:
-        return "mN"
-    if "(cn)" in text or "厘牛" in text:
-        return "cN"
-    if "(n)" in text or text.endswith("力n"):
-        return "N"
-    return None
+def header_unit(header, allowed, selected=None):
+    """核对映射列中明确标出的单位，兼容全角、方括号与微米符号。"""
+    import re
+
+    def key(unit):
+        return _normalize(unit).replace("μ", "u")
+
+    text = key(str(header))
+    tokens = re.findall(r"\(([^()]+)\)", text)
+    aliases = {key(u): u for u in allowed}
+    if not tokens:
+        tail = unicodedata.normalize("NFKC", str(header)).strip().lower().replace("μ", "u")
+        suffix_unit = re.search(r"(?:^|[ _/])(mm/mm|[mkc]?n|mm|um|%|lbf|kgf)$", tail)
+        if suffix_unit:
+            tokens.append(suffix_unit.group(1))
+    if not tokens:
+        for suffix, unit in (("毫牛", "mN"), ("厘牛", "cN"), ("力n", "N")):
+            if text.endswith(suffix):
+                tokens.append(key(unit))
+                break
+    if not tokens:
+        return None
+    if any(t not in aliases for t in tokens) or len(set(tokens)) != 1:
+        raise ImportFileError(f"列名 {header} 的单位不支持或不明确，可用单位为 {'、'.join(allowed)}")
+    if selected and key(selected) != tokens[0]:
+        raise ImportFileError(f"列名 {header} 的单位与所选 {selected} 不一致")
+    return aliases[tokens[0]]
 
 
 def parse_file(path, mode: str | None = None, *, sheet_name=0,
                header_row: int | str | None = "auto",
                column_mapping: dict[str, str] | None = None,
-               default_force_unit: str | None = None) -> ImportPreview:
+               default_force_unit: str | None = None, decimal_separator="auto") -> ImportPreview:
     """解析导入文件并逐行校验。
 
     mode 可选 'filament'/'textile'；缺省时按文件列自动推断：
     含直径列→单丝，含线密度列→纺织，两者都有或都没有→报错。
     """
+    if decimal_separator not in ("auto", ".", ","):
+        raise ImportFileError("无效数字格式")
     if mode is not None and mode not in VALID_MODES:
         raise ImportFileError(f"未知模式：{mode!r}")
     df = read_table(path, sheet_name=sheet_name, header_row=header_row,
@@ -322,8 +356,14 @@ def parse_file(path, mode: str | None = None, *, sheet_name=0,
                 raise ImportFileError(f"列映射字段不存在：{source!r}")
             if source:
                 mapping[key] = source
+    if len(set(mapping.values())) != len(mapping):
+        raise ImportFileError("同一列不能同时映射到多个字段，请检查列映射")
     if "breaking_force" not in mapping:
         raise ImportFileError("缺少必填列「断裂强力」")
+    for field, units in (("diameter_um", ("μm",)), ("linear_density_dtex", ("dtex",)),
+                         ("density_gcm3", ("g/cm³",))):
+        if field in mapping and column_mapping and column_mapping.get(field):
+            header_unit(mapping[field], units)
 
     # 模式确定：按注册表中各模式的维度字段推断或校验
     mode_specs = list(MODES.values())
@@ -346,8 +386,8 @@ def parse_file(path, mode: str | None = None, *, sheet_name=0,
                 f"{spec.label}需要「{spec.dim_label}」列"
                 f"（若文件为其他维度数据请改选对应模式）")
 
-    force_unit_hint = default_force_unit or _force_unit_from_header(
-        mapping.get("breaking_force", "")) or "cN"
+    declared = header_unit(mapping["breaking_force"], sorted(VALID_FORCE_UNITS), default_force_unit)
+    force_unit_hint = declared or default_force_unit or "cN"
     if force_unit_hint not in VALID_FORCE_UNITS:
         raise ImportFileError("默认强力单位仅支持 cN/N/mN")
     preview = ImportPreview(
@@ -365,21 +405,37 @@ def parse_file(path, mode: str | None = None, *, sheet_name=0,
             continue                 # 整行全空跳过
 
         sample_no = _parse_text(row[mapping["sample_no"]]) if "sample_no" in mapping else None
-        force = _parse_number(row[mapping["breaking_force"]], "断裂强力", row_number, errors)
-        unit = _parse_force_unit(
-            row[mapping["force_unit"]] if "force_unit" in mapping else force_unit_hint,
-            row_number, errors)
+        force = _parse_number(row[mapping["breaking_force"]], "断裂强力", row_number, errors,
+                              decimal_separator)
+        raw_unit = row[mapping["force_unit"]] if "force_unit" in mapping else None
+        unit = _parse_force_unit(force_unit_hint if _is_blank(raw_unit) else raw_unit,
+                                 row_number, errors)
+        if unit in VALID_FORCE_UNITS and (declared or default_force_unit) and unit != force_unit_hint:
+            errors.append(RowError(row_number, f"强力单位 {unit} 与表头或设置 {force_unit_hint} 冲突",
+                                   "force_unit", raw_unit))
+        if _is_blank(raw_unit) and not declared and not default_force_unit:
+            warnings.append(RowError(row_number, "未标注强力单位，按默认 cN 读取", "force_unit"))
+        if decimal_separator == "auto":
+            for field in ("breaking_force", spec.dim_field, "density_gcm3"):
+                if field in mapping and "," in str(row[mapping[field]]):
+                    raw = row[mapping[field]]
+                    try:
+                        parsed = parse_decimal_text(str(raw))
+                    except ValueError:
+                        continue
+                    warnings.append(RowError(row_number, f"自动解析 {raw} 为 {parsed}，请确认小数点",
+                                             field, raw))
 
         density = test_date = None
         dim = _parse_number(row[mapping[spec.dim_field]], spec.dim_label,
-                            row_number, errors)
+                            row_number, errors, decimal_separator)
         if dim is not None:
             _warn_out_of_range(dim, spec.dim_label, row_number,
                                *spec.dim_range, warnings)
         if spec.uses_density and "density_gcm3" in mapping \
                 and not _is_blank(row[mapping["density_gcm3"]]):
             density = _parse_number(row[mapping["density_gcm3"]], "密度(g/cm³)",
-                                    row_number, errors)
+                                    row_number, errors, decimal_separator)
             if density is not None:
                 _warn_out_of_range(density, "密度(g/cm³)", row_number,
                                    *RANGE_DENSITY_GCM3, warnings)
@@ -427,6 +483,13 @@ def parse_file(path, mode: str | None = None, *, sheet_name=0,
         ))
 
     preview.valid_rows = len(preview.samples)
+    if len(batch_values) > 1:
+        raise ImportFileError("文件含多个批次，请按批次拆分后导入：" + "、".join(sorted(batch_values)))
+    densities = {s.density_gcm3 for s in preview.samples if s.density_gcm3 is not None}
+    if len(densities) > 1:
+        raise ImportFileError("文件含多种密度，请按密度拆分后导入：" +
+                              "、".join(map(str, sorted(densities))))
+    preview.density = next(iter(densities), None)
     if len(batch_values) == 1:
         preview.batch_from_file = batch_values.pop()
     return preview

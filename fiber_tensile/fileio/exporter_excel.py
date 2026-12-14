@@ -30,7 +30,9 @@ def _styles():
 def _write_kv(ws, row: int, key, value, styles) -> int:
     _, bold, _, _ = styles
     ws.cell(row, 1, key).font = bold
-    set_cell_value(ws.cell(row, 2), value)
+    cell = set_cell_value(ws.cell(row, 2), value)
+    if isinstance(value, float):
+        cell.number_format = "0.0000######"
     return row + 1
 
 
@@ -53,7 +55,7 @@ def _write_table(ws, row: int, headers: list, rows: list, styles) -> int:
     return row
 
 
-def export_excel_report(path, batch, analysis=None, weibull=None) -> None:
+def export_excel_report(path, batch, analysis=None, weibull=None, *, fit_error='') -> None:
     """导出一个批次的 Excel 报告。analysis/weibull 由调用方计算后传入。"""
     from io import BytesIO
 
@@ -68,7 +70,8 @@ def export_excel_report(path, batch, analysis=None, weibull=None) -> None:
     styles = _styles()
     spec = get_mode_spec(batch.mode)
     unit = spec.strength_unit
-    weibull_error = "无法进行 Weibull 分析（至少需要 2 个有效且不完全相同的强度值）"
+    from ..config import APP_VERSION
+    weibull_error = fit_error or "无法进行 Weibull 分析（至少需要 2 个有效且不完全相同的强度值）"
     if weibull is not None:
         try:
             weibull = weibull_in_gpa(weibull, unit, batch.density)
@@ -79,7 +82,7 @@ def export_excel_report(path, batch, analysis=None, weibull=None) -> None:
     ws = wb.active
     ws.title = "统计汇总"
     ws.column_dimensions["A"].width = 18
-    ws.column_dimensions["B"].width = 26
+    ws.column_dimensions["B"].width = 52
     ws.column_dimensions["C"].width = 14
 
     row = 1
@@ -110,11 +113,11 @@ def export_excel_report(path, batch, analysis=None, weibull=None) -> None:
                    f"最小值({unit})", f"最大值({unit})"]
         values = [
             analysis.n,
-            round(analysis.mean, 2),
-            round(analysis.std, 2) if analysis.std is not None else "—",
-            round(analysis.cv_percent, 2) if analysis.cv_percent is not None else "—",
-            round(analysis.min_val, 2),
-            round(analysis.max_val, 2),
+            analysis.mean,
+            analysis.std if analysis.std is not None else "—",
+            analysis.cv_percent if analysis.cv_percent is not None else "—",
+            analysis.min_val,
+            analysis.max_val,
         ]
         row = _write_table(ws, row, headers, [values], styles)
     else:
@@ -127,14 +130,17 @@ def export_excel_report(path, batch, analysis=None, weibull=None) -> None:
     row += 1
     if weibull is not None:
         kv_rows = [
+            ("软件版本", APP_VERSION),
+            ("拟合方法", weibull.fallback_reason or weibull.fit_label),
+            ("63.2% 强度(GPa)", weibull.sigma0 + weibull.gamma),
             ("排序概率方法", rank_method_label(weibull.rank_method)),
-            ("Weibull 模数 m", round(weibull.m, 4)),
-            ("特征强度 σ₀(GPa)", weibull.sigma0),
+            ("Weibull 模数 m", weibull.m),
+            ("尺度 σ₀(GPa)" if weibull.gamma else "特征强度 σ₀(GPa)", weibull.sigma0),
             ("位置参数 γ(GPa)", weibull.gamma),
             ("横坐标 X", weibull_x_label(weibull)),
             ("拟合直线斜率 m", weibull.m),
             ("拟合直线截距 a", weibull_intercept(weibull)),
-            ("拟合优度 R²", round(weibull.r2, 4)),
+            ("拟合优度 R²", weibull.r2),
         ]
         for k, v in kv_rows:
             row = _write_kv(ws, row, k, v, styles)
@@ -163,8 +169,8 @@ def export_excel_report(path, batch, analysis=None, weibull=None) -> None:
             s.force_unit,
             dim,
             batch.density if batch.density is not None else "—",
-            round(s.strength, 2) if s.strength is not None else "—",
-            round(s.strength_mpa, 2) if s.strength_mpa is not None else "—",
+            s.strength if s.strength is not None else "—",
+            s.strength_mpa if s.strength_mpa is not None else "—",
             s.remark or "",
             s.test_date or "",
         ])
@@ -214,6 +220,8 @@ def export_excel_report(path, batch, analysis=None, weibull=None) -> None:
             ("拟合优度 R²", weibull.r2),
             ("排序概率方法", rank_method_label(weibull.rank_method)),
             ("拟合直线点数", len(line_x)),
+            ("拟合方法", weibull.fallback_reason or weibull.fit_label),
+            ("软件版本", APP_VERSION),
             ("绘图范围", "散点 X 最小值至最大值，X 等间距"),
             ("Origin 绘图", "本表 A/B 列画拟合线；分析数据表 D/E 列画散点，均用线性坐标轴。"),
         ]

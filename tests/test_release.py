@@ -77,3 +77,35 @@ def test_verify_remote_assets(dist, fault):
             verify_assets(paths, release)
     else:
         verify_assets(paths, release)
+
+
+@pytest.mark.parametrize("fault", [None, "dirty", "commit", "version", "sha256", "missing"])
+def test_build_provenance(dist, fault):
+    import json
+    files = [dist / APP_NAME / f"{APP_NAME}.exe", dist / f"{APP_NAME}单文件版.exe"]
+    checks = [dict(commit="abc", version=APP_VERSION, dirty=False, sha256=sha256(p)) for p in files]
+    if fault and fault != "missing":
+        checks[0][fault] = "incorrect"
+    if fault != "missing":
+        (dist / "package-checks.json").write_text(json.dumps(checks), encoding="utf8")
+    if fault:
+        with pytest.raises(ValueError):
+            release_tool.verified_build(dist, "abc")
+    else:
+        builds = release_tool.verified_build(dist, "abc")
+        paths = local_assets(prepare(dist))
+        release_tool.check_prepared(paths, builds)
+        paths[1].write_bytes(b"modified")
+        with pytest.raises(ValueError):
+            release_tool.check_prepared(paths, builds)
+
+
+def test_resume_only_matching_partial_release(dist):
+    paths = local_assets(prepare(dist))
+    asset = {"name": paths[0].name, "state": "uploaded", "size": paths[0].stat().st_size,
+             "digest": f"sha256:{sha256(paths[0])}"}
+    release = {"tagName": f"v{APP_VERSION}", "assets": [asset]}
+    assert release_tool.missing_assets(paths, release) == paths[1:]
+    asset["digest"] = "bad"
+    with pytest.raises(ValueError):
+        release_tool.missing_assets(paths, release)

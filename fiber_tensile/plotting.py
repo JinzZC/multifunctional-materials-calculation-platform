@@ -43,6 +43,8 @@ def build_weibull_figure(series, labels=None, title="Weibull 分布拟合图",
     if labels is None:
         labels = [f"批次 {i + 1}" for i in range(len(series))]
     for w, label in zip(series, labels):
+        if w.fallback_reason:
+            label += " [三参数回退至二参数]"
         ax.scatter(w.x, w.y, s=26, zorder=3, label=(
             f"{label}（m={w.m:.2f}，$\\sigma_0$={w.sigma0:.4f} GPa，R²={w.r2:.3f}）"))
         # 拟合直线：y = m·x − m·ln(σ₀)

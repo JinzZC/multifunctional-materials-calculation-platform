@@ -39,8 +39,12 @@ class BatchOptions:
     curve_fit_hi: float = 0.7
     curve_disp_unit: str = "mm"
     curve_force_unit: str = "N"
+    decimal_separator: str = "auto"
+    allow_partial_fiber: bool = False
 
     def __post_init__(self) -> None:
+        if self.decimal_separator not in ("auto", ".", ","):
+            raise ValueError("无效数字格式")
         if self.data_type not in DATA_TYPES:
             raise ValueError(f"未知批量数据类型：{self.data_type!r}")
         if self.duplicate_policy not in {"rename", "skip", "allow"}:
@@ -116,11 +120,19 @@ def _resolved_name(conn, data_type: str, requested: str, policy: str) -> str | N
 def _warning_text(item) -> str:
     row = getattr(item, "row_number", None)
     prefix = f"第 {row} 行：" if row else ""
-    return prefix + str(getattr(item, "message", item))
+    field = getattr(item, "column", "")
+    return prefix + (f"[{field}] " if field else "") + str(getattr(item, "message", item))
 
 
 def _process_fiber(conn, path: Path, options: BatchOptions) -> BatchResult:
-    preview = parse_file(path, mode=options.fiber_mode)
+    preview = parse_file(path, mode=options.fiber_mode, decimal_separator=options.decimal_separator)
+    if preview.errors and (not options.allow_partial_fiber or not preview.samples):
+        details = "\n".join(_warning_text(e) for e in preview.errors)
+        return BatchResult(str(path), "fiber", "失败", path.stem,
+                           input_rows=preview.total_rows, valid_rows=preview.valid_rows,
+                           warning_count=len(preview.warnings),
+                           summary="文件未写入，请修正错误后重试", error=details,
+                           warnings=[_warning_text(w) for w in preview.warnings])
     if not preview.samples:
         raise ValueError("没有可导入的有效纤维数据")
     requested = preview.batch_from_file or path.stem
@@ -131,24 +143,23 @@ def _process_fiber(conn, path: Path, options: BatchOptions) -> BatchResult:
                            valid_rows=preview.valid_rows,
                            warning_count=len(preview.warnings),
                            summary="存在同名批次，已按设置跳过")
-    densities = sorted({s.density_gcm3 for s in preview.samples
-                        if s.density_gcm3 is not None})
-    density = densities[0] if densities else None
+    density = preview.density
     warnings = [_warning_text(w) for w in preview.warnings]
-    if len(densities) > 1:
-        warnings.append(f"文件含多种密度，批次密度采用 {density:g} g/cm³")
+    rejected = len({e.row_number for e in preview.errors})
+    warnings.extend("拒收 " + _warning_text(e) for e in preview.errors)
     bid, count = create_batch_with_samples(
         conn, Batch(batch_name=name, mode=preview.inferred_mode, density=density,
                     remark=f"批量计算中心导入：{path.name}"), preview.samples)
     return BatchResult(
-        str(path), "fiber", "成功", name, bid, preview.total_rows, count,
-        len(warnings), f"已创建纤维批次，写入 {count} 条数据", warnings=warnings)
+        str(path), "fiber", "部分成功" if rejected else "成功", name, bid, preview.total_rows, count,
+        len(warnings), f"写入 {count} 条，拒收 {rejected} 行，跳过空行 {preview.total_rows - count - rejected} 行",
+        warnings=warnings)
 
 
 def _process_surface(conn, path: Path, options: BatchOptions) -> BatchResult:
-    preview = parse_measurement_file(path)
+    preview = parse_measurement_file(path, decimal_separator=options.decimal_separator)
     if preview.errors:
-        details = "；".join(_warning_text(e) for e in preview.errors[:5])
+        details = "\n".join(_warning_text(e) for e in preview.errors)
         raise ValueError(f"存在 {len(preview.errors)} 条阻断性错误：{details}")
     method = preview.method or options.surface_method
     requested = preview.sample_name or path.stem
@@ -168,7 +179,9 @@ def _process_surface(conn, path: Path, options: BatchOptions) -> BatchResult:
 
 
 def _process_curve(conn, path: Path, options: BatchOptions) -> BatchResult:
-    disp, force = parse_curve_file(path)
+    disp, force = parse_curve_file(path, disp_unit=options.curve_disp_unit,
+                                   force_unit=options.curve_force_unit,
+                                   decimal_separator=options.decimal_separator)
     disp_scale = 0.001 if options.curve_disp_unit == "um" else 1.0
     force_scale = {"N": 1.0, "cN": 0.01, "mN": 0.001}[options.curve_force_unit]
     disp_mm = [value * disp_scale for value in disp]
@@ -220,20 +233,34 @@ def process_files(conn, paths: Iterable[str | Path], options: BatchOptions,
     return results
 
 
+def _checked_results(path, results):
+    items = list(results)
+    target = Path(path).resolve()
+    if any(target == Path(item.source).resolve() for item in items):
+        raise ValueError("日志不能覆盖输入文件")
+    return items
+
+
 def export_results_csv(path: str | Path, results: Iterable[BatchResult]) -> None:
     """导出带 UTF-8 BOM 的批处理审计日志。"""
-    target = Path(path)
-    with target.open("w", encoding="utf-8-sig", newline="") as handle:
+    from ..fileio.atomic import atomic_write
+    items = _checked_results(path, results)
+    atomic_write(path, lambda temporary: _write_csv(temporary, items))
+
+
+def _write_csv(path, results):
+    from ..fileio.excel_safe import spreadsheet_safe_text
+    with Path(path).open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["源文件", "数据类型", "状态", "记录名称", "记录ID",
                          "输入行数", "有效行数", "警告数", "摘要", "错误", "警告明细"])
         for result in results:
-            writer.writerow([
+            writer.writerow(map(spreadsheet_safe_text, [
                 result.source, result.data_type, result.status, result.record_name,
                 result.record_id or "", result.input_rows, result.valid_rows,
                 result.warning_count, result.summary, result.error,
                 "\n".join(result.warnings),
-            ])
+            ]))
 
 
 def export_results_excel(path: str | Path, results: Iterable[BatchResult]) -> None:
@@ -246,6 +273,7 @@ def export_results_excel(path: str | Path, results: Iterable[BatchResult]) -> No
     from ..fileio.atomic import atomic_write_bytes
     from ..fileio.excel_safe import append_safe_row
 
+    results = _checked_results(path, results)
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "批量计算结果"
@@ -262,6 +290,15 @@ def export_results_excel(path: str | Path, results: Iterable[BatchResult]) -> No
             result.warning_count, result.summary, result.error,
             "\n".join(result.warnings),
         ])
+    detail = workbook.create_sheet("问题明细")
+    append_safe_row(detail, ["源文件", "类型", "内容"])
+    for result in results:
+        for msg in result.warnings:
+            append_safe_row(detail, [result.source, "警告或拒收", msg])
+        if result.error:
+            for msg in result.error.splitlines():
+                append_safe_row(detail, [result.source, "错误", msg])
+    detail.freeze_panes = "A2"
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     widths = (44, 12, 10, 24, 10, 12, 12, 10, 40, 50, 60)

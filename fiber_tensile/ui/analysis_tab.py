@@ -12,11 +12,12 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import sanitize_filename
+from ..core.formulas import recalculated_batch
 from ..core.models import MODE_LABELS, Batch
 from ..core.modes import strength_unit_label
 from ..core.statistics import batch_statistics
 from ..core.weibull import (
-    RANK_METHODS, weibull_fit, weibull_fit_3p, weibull_fit_mle, weibull_in_gpa,
+    RANK_METHODS, fit_weibull, weibull_in_gpa,
 )
 from ..data.repository import get_batch, get_strengths, list_batches
 from . import prefs
@@ -26,7 +27,7 @@ UNSAVED = -1   # 批次组合框「当前未保存数据」的哨兵值
 logger = logging.getLogger(__name__)
 
 
-def export_batch_report(parent: QWidget, batch: Batch, strengths: list, kind: str,
+def export_batch_report(parent: QWidget, batch: Batch, kind: str,
                         fit_method: str = "lsq", rank_method: str = "hazen") -> None:
     """导出一个批次（或未保存数据）的 Excel/PDF 报告。kind: 'xlsx' | 'pdf'。"""
     import os
@@ -34,22 +35,21 @@ def export_batch_report(parent: QWidget, batch: Batch, strengths: list, kind: st
     from ..fileio.exporter_excel import export_excel_report
     from ..fileio.exporter_pdf import export_pdf_report
 
-    if not strengths:
+    if not batch.samples:
         QMessageBox.warning(parent, "无法导出", "当前没有数据可导出。")
         return
     try:
+        batch = recalculated_batch(batch)
+        strengths = [s.strength for s in batch.samples]
         stats = batch_statistics(strengths)
     except ValueError as e:
         QMessageBox.warning(parent, "无法导出", str(e))
         return
+    fit_error = ""
     try:
-        if fit_method == "mle":
-            weibull = weibull_fit_mle(strengths, rank_method)
-        elif fit_method == "mle3p":
-            weibull = weibull_fit_3p(strengths, rank_method)
-        else:
-            weibull = weibull_fit(strengths, rank_method)
-    except ValueError:
+        weibull = fit_weibull(strengths, fit_method, rank_method)
+    except ValueError as exc:
+        fit_error = str(exc)
         weibull = None
     ext = kind
     start = prefs.last_dir()
@@ -63,9 +63,9 @@ def export_batch_report(parent: QWidget, batch: Batch, strengths: list, kind: st
     prefs.set_last_dir(os.path.dirname(path))
     try:
         if kind == "xlsx":
-            export_excel_report(path, batch, stats, weibull)
+            export_excel_report(path, batch, stats, weibull, fit_error=fit_error)
         else:
-            export_pdf_report(path, batch, stats, weibull)
+            export_pdf_report(path, batch, stats, weibull, fit_error=fit_error)
     except Exception as e:  # noqa: BLE001 — 导出异常一律提示给用户
         logger.warning(f"导出 {kind} 报告失败：{e}")
         QMessageBox.critical(parent, "导出失败", str(e))
@@ -119,7 +119,7 @@ class AnalysisTab(QWidget):
         wfit_row.addWidget(QLabel("拟合方法："))
         self._combo_wfit = QComboBox()
         self._combo_wfit.addItem("二参数线性最小二乘法", "lsq")
-        self._combo_wfit.addItem("极大似然法（MLE，参数最优）", "mle")
+        self._combo_wfit.addItem("二参数极大似然法（MLE）", "mle")
         self._combo_wfit.addItem("三参数 Weibull（非线性最小二乘）", "mle3p")
         saved_fit = prefs.weibull_fit_method()
         saved_fit_index = self._combo_wfit.findData(saved_fit)
@@ -262,13 +262,7 @@ class AnalysisTab(QWidget):
         method = self._combo_wfit.currentData()
         rank_method = self._combo_rank.currentData()
         try:
-            if method == "mle":
-                w = weibull_fit_mle(strengths, rank_method)
-            elif method == "mle3p":
-                w = weibull_fit_3p(strengths, rank_method)
-            else:
-                w = weibull_fit(strengths, rank_method)
-            w = weibull_in_gpa(w, unit, density)
+            w = weibull_in_gpa(fit_weibull(strengths, method, rank_method), unit, density)
         except ValueError as e:
             self._lbl_m.setText("Weibull 模数 m：—")
             self._lbl_sigma0.setText("特征强度 σ₀：—")
@@ -281,10 +275,11 @@ class AnalysisTab(QWidget):
             return
         self._ensure_canvas()
         self._weibull_error = None
-        self._lbl_m.setText(f"Weibull 模数 m = {w.m:.4f}")
+        self._lbl_m.setText(f"Weibull 模数 m = {w.m:.4f}　{w.fallback_reason or w.fit_label}")
         sigma0_text = f"特征强度 σ₀ = {w.sigma0:.4f} GPa"
         if w.gamma > 0:
-            sigma0_text += f"　位置参数 γ = {w.gamma:.4f} GPa"
+            sigma0_text = (f"尺度 σ₀ = {w.sigma0:.4f} GPa　位置 γ = {w.gamma:.4f} GPa"
+                           f"　63.2% 强度 = {w.sigma0 + w.gamma:.4f} GPa")
         self._lbl_sigma0.setText(sigma0_text)
         self._lbl_r2.setText(f"拟合优度 R² = {w.r2:.4f}")
         self._canvas.draw_weibull([w], labels=[name], sigma0_unit="GPa")
@@ -312,9 +307,9 @@ class AnalysisTab(QWidget):
         payload = self._current_payload()
         if payload is None:
             return
-        _, _, _, batch, strengths = payload
+        _, _, _, batch, _ = payload
         export_batch_report(
-            self, batch, strengths, kind,
+            self, batch, kind,
             fit_method=self._combo_wfit.currentData(),
             rank_method=self._combo_rank.currentData(),
         )

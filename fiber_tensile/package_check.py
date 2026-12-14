@@ -1,6 +1,7 @@
 """Opt-in packaged verification with synthetic inputs and isolated user state."""
 
 import json
+import sys
 from pathlib import Path
 
 
@@ -86,7 +87,10 @@ def run(output_path):
                 np.testing.assert_allclose(np.asarray(line)[:, 1], ax.lines[0].get_ydata())
             finally:
                 workbook.close()
-            checks = dict(version=APP_VERSION, navigation=6, modulus_gpa=result.modulus_gpa,
+            build = {"commit": "source", "dirty": True}
+            if getattr(sys, "frozen", False):
+                build = json.loads((Path(sys._MEIPASS) / "build-info.json").read_text(encoding="utf8"))
+            checks = dict(build=build, version=APP_VERSION, navigation=6, modulus_gpa=result.modulus_gpa,
                           database_isolated=True, settings_isolated=True,
                           exports=["xlsx", "pdf", "csv"], history=True,
                           weibull_gpa=True, weibull_line_points=100)

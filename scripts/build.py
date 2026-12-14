@@ -6,7 +6,9 @@
 运行：py -3 scripts/build.py（或双击 scripts\\build.bat）
 """
 
+import json
 import subprocess
+import tempfile
 import sys
 import os
 from pathlib import Path
@@ -83,8 +85,17 @@ def run(args: list) -> None:
 
 
 def main() -> None:
-    run([*_COMMON, "--name", "多功能计算平台", "main.py"])
-    run([*_COMMON, "--onefile", "--name", "多功能计算平台单文件版", "main.py"])
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT))
+    except (OSError, subprocess.CalledProcessError):
+        commit, dirty = "unknown", True
+    with tempfile.TemporaryDirectory(prefix="fiber-build-") as tmp:
+        metadata = Path(tmp) / "build-info.json"
+        metadata.write_text(json.dumps({"commit": commit, "dirty": dirty}), encoding="utf8")
+        common = [*_COMMON, "--add-data", f"{metadata}{os.pathsep}."]
+        run([*common, "--name", "多功能计算平台", "main.py"])
+        run([*common, "--onefile", "--name", "多功能计算平台单文件版", "main.py"])
     print("打包完成：")
     print("  文件夹版：dist\\多功能计算平台\\多功能计算平台.exe")
     print("  单文件版：dist\\多功能计算平台单文件版.exe")

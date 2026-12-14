@@ -73,10 +73,11 @@ def analyze_curve(disp_mm, force_n, diameter_um, gauge_mm,
         raise ValueError("断裂点在曲线起点，数据异常")
 
     # 线性区：断裂点之前、力在 [fit_lo, fit_hi]×F_max 之间的点
-    sel = [i for i in range(break_idx + 1)
-           if fit_lo * f_max <= y[i] <= fit_hi * f_max]
+    lower = math.nextafter(fit_lo * f_max, -math.inf)
+    upper = math.nextafter(fit_hi * f_max, math.inf)
+    sel = [i for i in range(break_idx + 1) if lower <= y[i] <= upper]
     if len(sel) < 3:
-        raise ValueError("线性拟合区间内数据点不足（<3 个），请调整拟合区间比例")
+        raise ValueError(f"线性拟合区间内数据点不足（需要至少 3 个，实际 {len(sel)} 个），请调整拟合区间比例")
     fit_x = x[sel]
     fit_y = y[sel]
     x_span = float(np.ptp(fit_x))

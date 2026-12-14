@@ -38,19 +38,41 @@ def main() -> int:
     logger.info(f"启动 {APP_NAME} v{APP_VERSION}（数据库：{db_path}，日志：{log_path}）")
 
     conn = open_database(db_path)
+    backup_error = ""
     try:
         backup = create_daily_backup(conn, db_path)
         if backup is not None:
             logger.info(f"已创建每日自动备份：{backup}")
-    except Exception:
+    except Exception as exc:
+        backup_error = str(exc)
         # 备份失败不阻止软件启动，但必须写入日志供诊断。
         logger.exception("每日自动备份失败")
     win = MainWindow(conn)
-    win.show()
+    if backup_error:
+        win.backup_error = backup_error
+        win.statusBar().showMessage("自动备份失败，请在文件菜单查看备份状态。")
+    if len(sys.argv) == 3 and sys.argv[1] == "--measure-startup":
+        from pathlib import Path
+        from PySide6.QtCore import QTimer
+
+        def ready():
+            try:
+                with Path(sys.argv[2]).open("x", encoding="ascii") as marker:
+                    marker.write("ready")
+            finally:
+                app.quit()
+
+        QTimer.singleShot(0, ready)
+    else:
+        win.show()
     return app.exec()
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--measure-startup":
+        from scripts.test_environment import isolated_environment
+        with isolated_environment():
+            sys.exit(main())
     if len(sys.argv) == 3 and sys.argv[1] == "--verify-package":
         from fiber_tensile.package_check import run
         sys.exit(run(sys.argv[2]))

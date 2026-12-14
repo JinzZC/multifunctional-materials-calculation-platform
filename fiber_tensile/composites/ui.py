@@ -440,11 +440,11 @@ class CompositesTab(QWidget):
                                  row["inputs"]["ν_f"], row["inputs"]["ν_m"],
                                  row["inputs"]["ρ_f(g/cm³)"], row["inputs"]["ρ_m(g/cm³)"],
                                  row["inputs"]["V_f"])
-            pairs = [("纵向模量 E₁(GPa)", f"{result.e1_gpa:.2f}"),
-                     ("横向模量 E₂(GPa)", f"{result.e2_gpa:.2f}"),
-                     ("剪切模量 G₁₂(GPa)", f"{result.g12_gpa:.2f}"),
-                     ("主泊松比 ν₁₂", f"{result.nu12:.4f}"),
-                     ("密度 ρ_c(g/cm³)", f"{result.rho_gcm3:.3f}")]
+            pairs = [("纵向模量 E₁(GPa)", result.e1_gpa),
+                     ("横向模量 E₂(GPa)", result.e2_gpa),
+                     ("剪切模量 G₁₂(GPa)", result.g12_gpa),
+                     ("主泊松比 ν₁₂", result.nu12),
+                     ("密度 ρ_c(g/cm³)", result.rho_gcm3)]
         else:
             i = row["inputs"]
             if "w_f" in i:
@@ -453,9 +453,9 @@ class CompositesTab(QWidget):
             else:
                 result = compute_vf_density(i["ρ_c(g/cm³)"], i["ρ_f(g/cm³)"],
                                             i["ρ_m(g/cm³)"])
-            pairs = [("纤维体积分数 V_f", f"{result.vf:.4f}"),
-                     ("基体体积分数 V_m", f"{result.vm:.4f}"),
-                     ("孔隙率 V_v", f"{result.vv * 100:.2f}%"
+            pairs = [("纤维体积分数 V_f", result.vf),
+                     ("基体体积分数 V_m", result.vm),
+                     ("孔隙率 V_v", result.vv
                       if result.vv is not None else "—")]
         start = prefs.last_dir()
         safe_name = sanitize_filename(row["sample_name"])

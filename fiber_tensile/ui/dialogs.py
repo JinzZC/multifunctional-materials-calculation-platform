@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from ..core.models import MODE_LABELS, RowError, strength_unit_label
+from ..core.models import MODE_LABELS, strength_unit_label
 from ..core.modes import MODES
 from ..data.repository import list_batches
 from ..fileio.importer import (
@@ -76,13 +76,6 @@ class ImportWizardDialog(QDialog):
                     return None
                 settings = configured
                 continue
-            # 文件含多种密度时提醒（密度参与纺织模式的 MPa 换算）
-            densities = {s.density_gcm3 for s in preview.samples
-                         if s.density_gcm3 is not None}
-            if len(densities) > 1:
-                preview.warnings.append(RowError(
-                    1, f"文件含多种密度，批次密度将取 {min(densities):g}，请确认",
-                    "density_gcm3"))
             dlg = ImportWizardDialog(conn, preview, Path(path).name, parent)
             result = dlg.exec()
             if dlg._reconfigure:
@@ -120,7 +113,7 @@ class ImportWizardDialog(QDialog):
         layout.addWidget(QLabel(
             f"文件：{filename}　　模式：{MODE_LABELS[p.inferred_mode]}　　"
             f"表头：第 {p.header_row} 行　　共 {p.total_rows} 行数据，"
-            f"有效 {p.valid_rows} 行，错误 {len(p.errors)} 行"))
+            f"有效 {p.valid_rows} 行，错误 {len({e.row_number for e in p.errors})} 行（{len(p.errors)} 处）"))
         layout.addWidget(QLabel(f"警告 {len(p.warnings)} 条（非阻断，详见下方列表）"))
 
         # 目标批次
@@ -204,14 +197,16 @@ class ImportWizardDialog(QDialog):
 
     def _on_target_changed(self, index: int) -> None:
         self._edit_name.setEnabled(index == 0)
+        density = self._preview.density
+        conflict = index > 0 and density is not None and self._batches[index - 1].density != density
+        self._btn_ok.setEnabled(not conflict and self._preview.valid_rows > 0)
+        self._btn_ok.setText("密度冲突，请更换批次" if conflict else "仅导入有效行")
 
     # ---- 结果 ----
 
     def result_payload(self) -> dict:
         p = self._preview
-        densities = {s.density_gcm3 for s in p.samples if s.density_gcm3 is not None}
-        density = next(iter(densities)) if len(densities) == 1 else (
-            min(densities) if densities else None)
+        density = p.density
         if self._combo_batch.currentIndex() == 0:
             name = self._edit_name.text().strip()
             if not name:

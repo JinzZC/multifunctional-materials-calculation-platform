@@ -98,6 +98,11 @@ class BatchCenterTab(QWidget):
         form.addRow("数据类型：", self._type)
         form.addRow("同名记录：", self._duplicate)
         form.addRow("扫描范围：", self._recursive)
+        self._decimal = QComboBox()
+        self._decimal.addItem("自动（1,234 按千分位）", "auto")
+        self._decimal.addItem("小数逗号", ",")
+        self._decimal.addItem("小数点", ".")
+        form.addRow("数字格式：", self._decimal)
 
         self._option_stack = QStackedWidget()
         self._option_stack.addWidget(self._fiber_options())
@@ -177,6 +182,8 @@ class BatchCenterTab(QWidget):
         self._fiber_mode.addItem("单根纤维", "filament")
         self._fiber_mode.addItem("纺织纤维", "textile")
         form.addRow("计算模式：", self._fiber_mode)
+        self._partial = QCheckBox("遇到错误行时仅写入有效行，记录拒收明细")
+        form.addRow(self._partial)
         return page
 
     def _surface_options(self) -> QWidget:
@@ -265,7 +272,8 @@ class BatchCenterTab(QWidget):
             data_type=self._type.currentData(),
             recursive=self._recursive.isChecked(),
             duplicate_policy=self._duplicate.currentData(),
-            fiber_mode=self._fiber_mode.currentData(),
+            fiber_mode=self._fiber_mode.currentData(), decimal_separator=self._decimal.currentData(),
+            allow_partial_fiber=self._partial.isChecked(),
             surface_method=self._surface_method.currentData(),
             curve_diameter_um=self._diameter.value(),
             curve_gauge_mm=self._gauge.value(),
@@ -323,15 +331,16 @@ class BatchCenterTab(QWidget):
         # 正常情况下 progress 已逐项加入；保留赋值以覆盖取消前的最终结果。
         self._results = list(results)
         success = sum(result.status == "成功" for result in results)
+        partial = sum(result.status == "部分成功" for result in results)
         failed = sum(result.status == "失败" for result in results)
         skipped = sum(result.status == "跳过" for result in results)
         cancelled = len(results) < len(self._paths)
         suffix = "；任务已取消" if cancelled else ""
         self._summary.setText(
             f"处理 {len(results)}/{len(self._paths)} 个文件：成功 {success}，"
-            f"失败 {failed}，跳过 {skipped}{suffix}")
+            f"部分成功 {partial}，失败 {failed}，跳过 {skipped}{suffix}")
         self._export.setEnabled(bool(results))
-        if success:
+        if success or partial:
             self.data_changed.emit()
 
     @Slot(str)
@@ -358,7 +367,8 @@ class BatchCenterTab(QWidget):
         self._cancel.setEnabled(busy)
         self._cancel.setText("取消")
         for widget in (self._run, self._add_files, self._add_folder, self._remove,
-                       self._clear, self._type, self._duplicate):
+                       self._clear, self._type, self._duplicate, self._option_stack,
+                       self._decimal, self._recursive):
             widget.setEnabled(not busy)
 
     def _export_log(self) -> None:
@@ -371,12 +381,12 @@ class BatchCenterTab(QWidget):
             return
         prefs.set_last_dir(str(Path(path).parent))
         try:
-            if "CSV" in selected or Path(path).suffix.lower() == ".csv":
-                target = str(Path(path).with_suffix(".csv"))
-                export_results_csv(target, self._results)
-            else:
-                target = str(Path(path).with_suffix(".xlsx"))
-                export_results_excel(target, self._results)
+            as_csv = "CSV" in selected or Path(path).suffix.lower() == ".csv"
+            target = Path(path).with_suffix(".csv" if as_csv else ".xlsx")
+            if target.resolve() in {p.resolve() for p in self._paths}:
+                raise ValueError("日志不能覆盖输入文件")
+            export = export_results_csv if as_csv else export_results_excel
+            export(target, self._results)
         except Exception as exc:
             QMessageBox.critical(self, "导出失败", str(exc))
             return
